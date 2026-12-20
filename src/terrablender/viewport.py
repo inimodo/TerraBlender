@@ -13,17 +13,20 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 from shapely import STRtree
+from pyproj import Transformer
 from shapely.geometry import shape
 
 from .gl_view import MeshRenderer, triangle_buffer
 from .geometry import approximate_footprint
+from .geo import WGS84
 from .heights import building_shift, shifted, terrain_mismatch
+from .street_imagery import merge_catalogues
 from .terrain import elevation_at, grid_mesh, read_grid
 
 
 VIEW_COLORS = {
     "sky_top": "#1b2430", "sky_bottom": "#10151c", "grid": "#222d3a", "grid_major": "#2d3b4c",
-    "text": "#c5d0db", "accent": "#e8a54b",
+    "text": "#c5d0db", "accent": "#e8a54b", "photo": "#5ec8e5",
 }
 STATUS_COLORS = {
     "Pending": "#e06e69",
@@ -160,6 +163,26 @@ class SceneSnapshot:
     spatial_index: STRtree
     terrain_info: dict | None = None
     height_mismatch: dict | None = None
+    photos: list | None = None
+    photo_positions: np.ndarray | None = None
+
+
+def photo_positions(pictures, settings, grid):
+    """Local x, y, ground z and heading (radians, NaN if unreported) of each photograph."""
+    if not pictures or not settings.get("crs"):
+        return np.zeros((0, 4), dtype=np.float64)
+    transformer = Transformer.from_crs(WGS84, settings["crs"], always_xy=True)
+    origin_x, origin_y, _ = settings["origin"]
+    xs, ys = transformer.transform([p["lon"] for p in pictures], [p["lat"] for p in pictures])
+    result = np.zeros((len(pictures), 4), dtype=np.float64)
+    result[:, 0] = np.asarray(xs) - origin_x
+    result[:, 1] = np.asarray(ys) - origin_y
+    for index, (x, y) in enumerate(result[:, :2]):
+        ground = elevation_at(x, y, grid) if grid else None
+        result[index, 2] = ground if ground is not None else np.nan
+    result[:, 3] = [math.radians(p["heading"]) if isinstance(p.get("heading"), (int, float)) else np.nan
+                    for p in pictures]
+    return result
 
 
 def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
@@ -257,6 +280,21 @@ class SceneLoader:
                 logging.warning("Preview of building %s failed: %s", identity, error)
                 building["display_status"] = "Preview unavailable"
                 warnings.append(f"{building['name']} preview unavailable. {error}")
+        photos, positions = None, None
+        street = project.state("street_imagery")
+        if street and street.get("catalogues"):
+            settings = project.settings()
+            photo_key = ("photos", tuple(street["catalogues"]), json.dumps([settings.get("crs"), settings.get("origin")]),
+                         terrain["path"] if terrain else None)
+            keep.add(photo_key)
+            try:
+                if photo_key not in self.cache:
+                    pictures = merge_catalogues(project, street["catalogues"])
+                    self.cache[photo_key] = pictures, photo_positions(pictures, settings, grid)
+                photos, positions = self.cache[photo_key]
+            except Exception as error:
+                logging.warning("Street imagery unavailable: %s", error)
+                warnings.append(f"Street imagery unavailable. {error}")
         self.cache = {key: value for key, value in self.cache.items() if key in keep}
         bounds = None
         if source:
@@ -264,7 +302,8 @@ class SceneLoader:
             maxima = np.max([mesh.vertices.max(axis=0) for mesh in source], axis=0)
             bounds = tuple(map(float, minima)), tuple(map(float, maxima))
         footprints = STRtree([shape(json.loads(row["footprint"])) for row in buildings])
-        return SceneSnapshot(buildings, source, output, warnings, bounds, footprints, terrain_info, mismatch)
+        return SceneSnapshot(buildings, source, output, warnings, bounds, footprints, terrain_info, mismatch,
+                             photos, positions)
 
 
 @dataclass
@@ -294,6 +333,7 @@ class Camera:
 
 class Viewport(QWidget):
     picked = Signal(object, bool)
+    photo_picked = Signal(object)
     camera_changed = Signal(object)
 
     def __init__(self, *, source: bool, parent=None):
@@ -310,7 +350,9 @@ class Viewport(QWidget):
         self.pan_at = None
         self.renderer = None
         self.software_only = False
-        self.layers = {"terrain": True, "buildings": True}
+        self.layers = {"terrain": True, "buildings": True, "photos": True}
+        self.photos, self.photo_xyz = [], np.zeros((0, 4))
+        self.photo_hits = []
         self.setMinimumSize(260, 200)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -321,6 +363,11 @@ class Viewport(QWidget):
 
     def set_scene(self, meshes, statuses, bounds):
         self.meshes, self.statuses, self.bounds = meshes, statuses, bounds
+        self.update()
+
+    def set_photos(self, photos, positions):
+        self.photos = list(photos or [])
+        self.photo_xyz = positions if positions is not None else np.zeros((0, 4))
         self.update()
 
     def set_layer(self, layer, visible):
@@ -406,7 +453,49 @@ class Viewport(QWidget):
             message = ("Import buildings or elevation data, or choose an area" if self.source
                        else "Generate a building to preview its Blender asset")
             painter.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
+        self.paint_photos(painter)
         self.paint_overlay(painter, spacing)
+
+    def paint_photos(self, painter):
+        """Camera positions as reported by contributors; heading wedges only where a heading exists."""
+        self.photo_hits = []
+        if not self.source or not self.layers["photos"] or not len(self.photo_xyz):
+            return
+        positions = self.photo_xyz[:, :3].copy()
+        floor = self.bounds[0][2] if self.bounds else 0.0
+        positions[:, 2] = np.where(np.isfinite(positions[:, 2]), positions[:, 2], floor) + 1.6
+        xs, ys, depths = self.projection(positions)
+        visible = (depths > 0.5) & (xs > -10) & (xs < self.width() + 10) & (ys > -10) & (ys < self.height() + 10)
+        if not visible.any():
+            return
+        headings = self.photo_xyz[:, 3]
+        tips = positions + np.stack([np.sin(headings), np.cos(headings), np.zeros(len(headings))], axis=1) * 4.0
+        tip_x, tip_y, _ = self.projection(np.nan_to_num(tips))
+        radius = 4.5 if visible.sum() < 400 else 3.0
+        accent, outline = QColor(VIEW_COLORS["photo"]), QColor(12, 17, 24, 220)
+        for index in np.flatnonzero(visible)[np.argsort(-depths[visible])]:
+            center = QPointF(xs[index], ys[index])
+            screen = np.array([tip_x[index] - xs[index], tip_y[index] - ys[index]])
+            if np.isfinite(headings[index]) and np.linalg.norm(screen) > 1e-3:
+                angle = math.atan2(screen[1], screen[0])
+                wedge = QPolygonF([center] + [QPointF(center.x() + 13 * math.cos(angle + offset),
+                                                      center.y() + 13 * math.sin(angle + offset))
+                                              for offset in (-0.45, 0, 0.45)])
+                painter.setPen(Qt.PenStyle.NoPen)
+                painter.setBrush(QColor(accent.red(), accent.green(), accent.blue(), 110))
+                painter.drawPolygon(wedge)
+            painter.setPen(QPen(outline, 1.2))
+            painter.setBrush(accent)
+            painter.drawEllipse(center, radius, radius)
+            self.photo_hits.append((center, index))
+
+    def photo_at(self, position):
+        best = None
+        for center, index in self.photo_hits:
+            distance = math.hypot(center.x() - position.x(), center.y() - position.y())
+            if distance <= 7 and (best is None or distance <= best[0]):
+                best = distance, index
+        return self.photos[best[1]] if best else None
 
     def paint_overlay(self, painter, spacing):
         font = painter.font()
@@ -504,6 +593,10 @@ class Viewport(QWidget):
         elif button == Qt.MouseButton.MiddleButton and not self.flying:
             self.pan_at = event.position()
         elif button == Qt.MouseButton.LeftButton and not self.flying:
+            photo = self.photo_at(event.position())
+            if photo is not None:
+                self.photo_picked.emit(photo)
+                return
             identity = next((identity for identity, area in reversed(self.hits)
                              if area.containsPoint(event.position(), Qt.FillRule.OddEvenFill)), None)
             if self.renderer and self.visible_meshes() and not self.software_only:

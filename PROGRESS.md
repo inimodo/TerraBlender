@@ -47,3 +47,39 @@
 - Tests: 26 passed with Python 3.13. Blender integration ran through a bpy 5.3.1 module shim, because no Blender executable is available in Cloud. Coverage includes height references, horizontal-only compound CRS, mismatch detection, resolution limits, bilinear sampling, a terrain rebuild, generation with a vertical shift, dropdown dialogs and the height banner. The Blender terrain for a 1,500 × 1,500 m, 1 m DEM matched the preview arrays exactly (2.17 M vertices, coordinates and UVs). The full import took about 6 s and the scene loads in 1.7 s. Viewport benchmark on Cloud llvmpipe: 90 ms per frame at 512², 784 ms at 2,048².
 - Known issues: not run on a physical Windows 11 machine, so the DWM title bar, Start menu shortcut, `pythonw` launch and GPU frame times are unverified. Blender 4.3 compatibility of the new terrain builder rests on stable mesh APIs but was only exercised with bpy 5.3. The user's own 1 m GeoTIFF and `109082.gml` were not available here. Confirm that the Wiener Null preset or **Place on terrain** fixes their scene. Very large terrains render slowly on software OpenGL; use a lower detail level there.
 - Next: confirm both fixes with the user's data on Windows 11. Then continue M4 with orthophoto and street-imagery providers.
+
+## 2026-12-20 — Orthophoto and street-imagery downloads (M4)
+
+- Feedback: the UI redesign was approved. The user reports that CityGML buildings still do not appear in the source view; they deferred that issue and asked to continue the roadmap. It remains open (see Known issues).
+- Orthophotos: new `imagery_provider.py` downloads Web Mercator tiles from basemap.at Orthofoto (Austria, about 0.3 m, CC BY 4.0), Sentinel-2 cloudless 2016 by EOX (worldwide, 10 m, CC BY 4.0; later non-commercial years are excluded) or a custom `https://` XYZ template with a required licence. It picks the finest zoom that fits the terrain detail's texture limit and 1,024 tiles. The tiles are mosaicked into a cropped EPSG:3857 RGB GeoTIFF with licence and attribution tags. The GeoTIFF is imported as an orthophoto source of the terrain through a new `fetch_orthophoto` job. Tiles and mosaics are cached per provider and level. Missing (404) tiles stay transparent, nodata 0. Measured black is lifted by one level so it is not mistaken for nodata.
+- Street imagery: new `street_imagery.py` queries the Panoramax federation (`api.panoramax.xyz`, no key). It pages through results for areas up to 4 km² and up to 2,000 photographs. Only open licences are kept (CC BY-SA, CC BY, CC0, Etalab, LO, ODbL); others are counted and skipped. It downloads thumbnail, 2,048 px or original JPEGs over four connections. It stores a catalogue with each photograph's reported position, heading, time, camera, accuracy, licence, producer and hosting instance. An unreachable instance only marks its photographs as unavailable. The new job is `fetch_street_imagery`, and its state lists the catalogues.
+- Shared `tiles.py` adds Web Mercator windows, a cached fetcher with missing-tile markers and size limits, and a small parallel fetcher.
+- Interface:
+  - A **Download** toolbar menu and **Data → Download open data** offer OSM buildings, elevation, orthophoto and street imagery.
+  - In the area picker, the separate download buttons became a **Download** menu with a primary button for the chosen download.
+  - New provider and image-size dialogs.
+  - The source view shows street-photo camera positions with heading wedges in a **Street photos** layer. Clicking a marker opens the photograph with its metadata, licence, attribution and a Panoramax link.
+  - Building properties list photographs within 40 m, and the status bar counts photographs.
+  - **Data sources and attribution** (Data and Help menus) lists every source's provider, licence and attribution and copies them.
+  - New download, camera and source icons.
+- Files:
+  - New: `tiles.py`, `imagery_provider.py`, `street_imagery.py`, `resources/icons/download*.svg`, `camera*.svg`, `source*.svg`, `tests/test_imagery.py`.
+  - Changed: `jobs.py`, `project.py` (`set_state`, job labels), `viewport.py`, `ui.py`, `dialogs.py`, `region_picker.py`, `tests/test_desktop.py`, `README.md`, `TASK.md`.
+- Tests:
+  - All 30 passed.
+  - New tests cover the orthophoto mosaic, a 404 tile, cache reuse, zoom selection, the coverage and template checks, and the orthophoto job texturing the terrain with recorded licence and attribution.
+  - They also cover street-imagery paging, de-duplication, licence filtering, an offline instance, image reuse, the area limit and local photo positions.
+  - On the desktop side, they cover the photo layer, marker picking, layer hiding, the nearby-photo property, the attribution table, and the download menu flows for both providers.
+- Live checks from Cloud, for Vienna Stephansplatz (about 0.4 × 0.3 km):
+  - basemap.at at zoom 19 (70 tiles, 11.6 s; a repeat run used the cache).
+  - Sentinel-2 cloudless at zoom 14.
+  - Panoramax: 46 of 46 CC BY-SA photographs at 2,048 px through the worker. The screenshot shows the textured terrain with camera markers.
+  - `maps1`–`maps4.wien.gv.at` are blocked by the Cloud proxy, so the provider uses `mapsneu.wien.gv.at`.
+- Known issues:
+  - **CityGML buildings are still not visible for the user.** The cause is unconfirmed. The Wiener Null / place-on-terrain options from the previous session may not have been applied, or the file differs from the tested structure. The user's `109082.gml`, the GeoTIFF and the worker log are needed to diagnose it.
+  - Photo markers are drawn as an overlay, so terrain and buildings do not hide them.
+  - Positions and headings are the contributors' values; camera matching is M5.
+  - The Panoramax web link uses the meta-catalogue viewer and was not verified in a browser.
+- Next:
+  - Diagnose the CityGML visibility with the user's data.
+  - Then start M5: per-building ranking of street photographs by distance, heading and visibility, followed by camera matching.

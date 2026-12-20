@@ -203,3 +203,86 @@ def dialogs_module():
     from terrablender import dialogs
 
     return dialogs
+
+
+def test_street_photos_downloads_and_attribution(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QComboBox, QDialog, QPushButton, QToolButton
+    from terrablender import dialogs, ui
+    from tests.test_imagery import VIENNA
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "photos")
+    path = tmp_path / "buildings.geojson"
+    lon, lat = 16.3706, 48.2074
+    path.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+        "type": "Feature", "properties": {"height": 12},
+        "geometry": {"type": "Polygon", "coordinates": [[[lon, lat], [lon + 0.0002, lat], [lon + 0.0002, lat + 0.0001],
+                                                          [lon, lat + 0.0001], [lon, lat]]]}}]}))
+    import_buildings(project, path, licence="fixture")
+    images = project.file("data/street_imagery/panoramax/images")
+    images.mkdir(parents=True)
+    from PIL import Image
+    Image.new("RGB", (64, 48), (90, 90, 90)).save(images / "a-sd.jpg")
+    record = {"id": "a", "lon": lon + 0.0001, "lat": lat - 0.0001, "heading": 0, "licence": "CC-BY-SA-4.0",
+              "producer": "Tester", "image": project.relative(images / "a-sd.jpg"), "assets": {}}
+    catalogue = project.file("data/street_imagery/panoramax/catalogue-test.json")
+    catalogue.write_text(json.dumps({"provider": "Panoramax", "downloaded": 1, "licences": ["CC-BY-SA-4.0"],
+                                     "items": [record]}))
+    project.set_state("street_imagery", {"catalogues": [project.relative(catalogue)]})
+    window = MainWindow(project.path)
+    window.resize(1280, 820)
+    window.show()
+    wait_for(lambda: window.scene is not None and window.source.photos)
+    assert "1 street photos" in window.status_counts.text()
+    window.select_in_view(window.scene.buildings[0]["id"], False)
+    assert "1 within 40 m" in window.properties_text()
+    window.source.repaint()
+    [(center, _)] = window.source.photo_hits
+    opened = []
+    monkeypatch.setattr(dialogs, "photo_dialog", lambda parent, project, photo: opened.append(photo["id"]))
+    QTest.mouseClick(window.source, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, center.toPoint())
+    assert opened == ["a"]
+    window.set_layer("photos", False)
+    window.source.repaint()
+    assert window.source.photo_hits == []
+
+    # The real photo dialog and the attribution list render without errors.
+    monkeypatch.undo()
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    shown = []
+    monkeypatch.setattr(QDialog, "exec", lambda self: shown.append(self) or QDialog.DialogCode.Rejected)
+    dialogs.photo_dialog(window, project, record)
+    window.show_attributions()
+    table = shown[-1].findChild(ui.QTreeWidget, "attributions")
+    texts = [[table.topLevelItem(i).text(c) for c in range(4)] for i in range(table.topLevelItemCount())]
+    assert ["Street imagery · 1 photographs", "Panoramax", "CC-BY-SA-4.0"] == texts[-1][:3]
+    assert texts[0][2] == "fixture"
+
+    # Download menu entries open the area picker with a matching primary button.
+    submitted = []
+    monkeypatch.setattr(window, "enqueue", lambda kind, payload, ids=None: submitted.append((kind, payload)))
+
+    def pick(dialog):
+        if isinstance(dialog, RegionPicker):
+            primary = [b.text() for b in dialog.findChildren(QPushButton) if b.property("primary")]
+            assert primary == [dialog.windowTitle()]
+            assert dialog.findChild(QToolButton, "downloadMenu").menu().actions()
+            for field, value in zip(dialog.fields, VIENNA):
+                field.setValue(value)
+            dialog.submit("orthophoto" if "orthophoto" in dialog.windowTitle() else "street")
+            return QDialog.DialogCode.Accepted
+        if dialog.windowTitle() == "Download orthophoto":
+            combo = dialog.findChild(QComboBox, "provider")
+            assert combo.currentData() == "basemap-at"
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", pick)
+    window.download_actions["orthophoto"].trigger()
+    window.download_actions["street"].trigger()
+    assert [kind for kind, _ in submitted] == ["fetch_orthophoto", "fetch_street_imagery"]
+    assert submitted[0][1]["provider"] == "basemap-at" and submitted[1][1]["size"] == "sd"
+    assert submitted[0][1]["bounds"] == pytest.approx(VIENNA)
+    window.thread_pool.waitForDone()
+    window.close()
+    app.processEvents()

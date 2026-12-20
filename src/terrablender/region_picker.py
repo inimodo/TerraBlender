@@ -9,8 +9,8 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QProcess, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QPushButton,
-    QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 from .geo import Region
@@ -175,9 +175,17 @@ class SoftwareMap(QWidget):
 class RegionPicker(QDialog):
     maplibre_available: bool | None = None
 
-    def __init__(self, bounds, parent=None, *, coverage=()):
+    DOWNLOADS = {
+        "download": ("OpenStreetMap buildings", "Queries the public Overpass service for up to 25 km²"),
+        "elevation": ("Elevation tiles", "Mapzen Terrain Tiles, about 30 m"),
+        "orthophoto": ("Orthophoto", "basemap.at aerial imagery, Sentinel-2 cloudless or a custom tile service"),
+        "street": ("Street imagery", "Openly licensed Panoramax street-level photographs"),
+    }
+
+    def __init__(self, bounds, parent=None, *, coverage=(), intent=None):
         super().__init__(parent)
-        self.setWindowTitle("Choose project area")
+        self.setWindowTitle(f"Download {self.DOWNLOADS[intent][0].lower()}" if intent in self.DOWNLOADS
+                            else "Choose project area")
         self.resize(800, 570)
         self.bounds = None
         self.action = None
@@ -224,16 +232,32 @@ class RegionPicker(QDialog):
         footer.addStretch()
         select = QPushButton("Select buildings in area")
         select.clicked.connect(lambda: self.submit("select"))
-        download = QPushButton("Download OSM buildings")
-        download.setToolTip("Queries the public Overpass service for up to 25 km²")
-        download.clicked.connect(lambda: self.submit("download"))
-        elevation = QPushButton("Download elevation")
-        elevation.setToolTip("Download Mapzen Terrain Tiles for this area")
-        elevation.clicked.connect(lambda: self.submit("elevation"))
+        download = QToolButton()
+        download.setObjectName("downloadMenu")
+        download.setText("Download")
+        download.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        download.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextOnly)
+        menu = QMenu(download)
+        for key, (label, tip) in self.DOWNLOADS.items():
+            entry = menu.addAction(label + "…")
+            entry.setToolTip(tip)
+            entry.setStatusTip(tip)
+            entry.triggered.connect(lambda checked=False, key=key: self.submit(key))
+        menu.setToolTipsVisible(True)
+        download.setMenu(menu)
         save = QPushButton("Save area")
-        save.setProperty("primary", True)
         save.clicked.connect(lambda: self.submit("save"))
-        for button in (select, download, elevation, save):
+        buttons = [select, download, save]
+        if intent in self.DOWNLOADS:
+            primary = QPushButton(f"Download {self.DOWNLOADS[intent][0].lower()}")
+            primary.setToolTip(self.DOWNLOADS[intent][1])
+            primary.clicked.connect(lambda: self.submit(intent))
+            primary.setProperty("primary", True)
+            primary.setDefault(True)
+            buttons.append(primary)
+        else:
+            save.setProperty("primary", True)
+        for button in buttons:
             footer.addWidget(button)
         layout.addLayout(footer)
         if QGuiApplication.platformName() in {"offscreen", "minimal"} or self.maplibre_available is False:

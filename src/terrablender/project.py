@@ -55,6 +55,8 @@ JOB_LABELS = {
     "import_buildings": "Import buildings",
     "fetch_elevation": "Download elevation",
     "fetch_osm": "Download OpenStreetMap buildings",
+    "fetch_orthophoto": "Download orthophoto",
+    "fetch_street_imagery": "Download street imagery",
     "import_raster": "Import raster",
     "generate": "Generate building",
     "rebuild_terrain": "Rebuild terrain",
@@ -178,6 +180,11 @@ class Project:
 
     def revision(self) -> int:
         return self.state("view_revision", 0)
+
+    def set_state(self, key: str, value: Any) -> None:
+        with self.connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)", (key, json.dumps(value)))
+            self.touch(connection)
 
     def pause_queue(self, paused: bool) -> None:
         with self.connect() as connection:

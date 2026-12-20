@@ -5,15 +5,18 @@ from __future__ import annotations
 import os
 from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QColor, QDesktopServices, QGuiApplication, QPixmap
 from PySide6.QtWidgets import (
-    QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
-    QGridLayout, QGroupBox, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox, QVBoxLayout, QWidget,
+    QAbstractItemView, QColorDialog, QComboBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFormLayout,
+    QGridLayout, QGroupBox, QHBoxLayout, QHeaderView, QLabel, QLayout, QLineEdit, QMessageBox, QPushButton,
+    QSpinBox, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from .geo import Region
 from .heights import VERTICAL_MODES, VERTICAL_PRESETS
+from .imagery_provider import DEFAULT_ORTHO_PROVIDER, ORTHO_PROVIDERS
+from .street_imagery import ATTRIBUTION as STREET_ATTRIBUTION, IMAGE_SIZES, MAX_AREA_KM2
 from .system import cuda_devices
 from .terrain import DEFAULT_TERRAIN_DETAIL, TERRAIN_DETAIL
 from .theme import swatch
@@ -462,3 +465,175 @@ def heights_dialog(parent, sources, mismatch):
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     return reference.value()
+
+
+def orthophoto_dialog(parent, bounds, region_note=""):
+    """Choose an orthophoto service. Returns {"provider", "custom"} or None."""
+    dialog, layout = form_dialog(parent, "Download orthophoto", "Download orthophoto",
+                                 "Tiles are cached in the project and mosaicked at the finest level the terrain "
+                                 "detail setting allows.")
+    form = form_layout()
+    provider = QComboBox()
+    provider.setObjectName("provider")
+    centre = ((bounds[0] + bounds[2]) / 2, (bounds[1] + bounds[3]) / 2)
+    for key, item in ORTHO_PROVIDERS.items():
+        west, south, east, north = item["coverage"]
+        inside = west <= centre[0] <= east and south <= centre[1] <= north
+        provider.addItem(item["label"] + ("" if inside else " — outside coverage"), key)
+    provider.addItem("Custom XYZ tile service…", "custom")
+    default = DEFAULT_ORTHO_PROVIDER
+    west, south, east, north = ORTHO_PROVIDERS[default]["coverage"]
+    if not (west <= centre[0] <= east and south <= centre[1] <= north):
+        default = "s2cloudless-2016"
+    provider.setCurrentIndex(provider.findData(default))
+    form.addRow("Provider", provider)
+    details = note("", "muted")
+    form.addRow("", details)
+    template = QLineEdit()
+    template.setObjectName("template")
+    template.setPlaceholderText("https://example.org/tiles/{z}/{x}/{y}.jpg")
+    licence = LicenceBox()
+    attribution = QLineEdit()
+    attribution.setPlaceholderText("Attribution required by the provider")
+    max_zoom = QSpinBox()
+    max_zoom.setRange(1, 22)
+    max_zoom.setValue(19)
+    custom_rows = [("Tile template", template), ("Licence", licence), ("Attribution", attribution),
+                   ("Finest zoom", max_zoom)]
+    for label, widget in custom_rows:
+        form.addRow(label, widget)
+    layout.addLayout(form)
+    layout.addWidget(note("Only use services whose terms permit downloading and caching for 3D scenes. "
+                          "Missing tiles stay transparent; nothing is filled in.", "faint"))
+
+    def update():
+        key = provider.currentData()
+        custom = key == "custom"
+        for label, widget in custom_rows:
+            widget.setVisible(custom)
+            form.labelForField(widget).setVisible(custom)
+        if custom:
+            details.setText("XYZ tiles in Web Mercator (EPSG:3857), 256 px.")
+        else:
+            item = ORTHO_PROVIDERS[key]
+            details.setText(f"{item['note']} Licence: {item['licence']}.")
+    provider.currentIndexChanged.connect(update)
+    update()
+    buttons = dialog_buttons(dialog, "Download")
+    layout.addWidget(buttons)
+    if region_note:
+        layout.insertWidget(1, note(region_note, "faint"))
+    while dialog.exec() == QDialog.DialogCode.Accepted:
+        key = provider.currentData()
+        if key != "custom":
+            return {"provider": key}
+        if not template.text().strip().startswith("https://") or not all(
+                part in template.text() for part in ("{z}", "{x}", "{y}")):
+            QMessageBox.warning(dialog, "Custom tiles", "Enter an https:// template that contains {z}, {x} and {y}.")
+            continue
+        if not licence.value():
+            QMessageBox.warning(dialog, "Custom tiles", "Enter the licence that permits downloading these tiles.")
+            continue
+        return {"provider": "custom", "custom": {"template": template.text().strip(), "licence": licence.value(),
+                                                 "attribution": attribution.text().strip(),
+                                                 "max_zoom": max_zoom.value()}}
+    return None
+
+
+def street_imagery_dialog(parent, area_km2):
+    """Choose the image size for a Panoramax download. Returns {"size"} or None."""
+    dialog, layout = form_dialog(parent, "Download street imagery", "Download street imagery",
+                                 "Openly licensed street-level photographs from the Panoramax federation, with "
+                                 "each contributor's position, heading and licence.")
+    form = form_layout()
+    size = QComboBox()
+    size.setObjectName("size")
+    for key, (label, _) in IMAGE_SIZES.items():
+        size.addItem(label, key)
+    size.setCurrentIndex(size.findData("sd"))
+    form.addRow("Image size", size)
+    form.addRow("Area", note(f"{area_km2:.2f} km² (up to {MAX_AREA_KM2:g} km² per download)", "muted"))
+    layout.addLayout(form)
+    layout.addWidget(note("Only photographs under open licences (CC BY-SA, CC BY, CC0, Etalab, ODbL) are kept. "
+                          f"{STREET_ATTRIBUTION}.", "faint"))
+    layout.addWidget(dialog_buttons(dialog, "Download"))
+    if dialog.exec() != QDialog.DialogCode.Accepted:
+        return None
+    return {"size": size.currentData()}
+
+
+def photo_dialog(parent, project, photo):
+    """Show one street photograph with its reported metadata and licence."""
+    dialog, layout = form_dialog(parent, "Street photograph", photo.get("producer") or "Street photograph")
+    dialog.setMinimumWidth(560)
+    image = QLabel()
+    image.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    pixmap = QPixmap(str(project.file(photo["image"]))) if photo.get("image") else QPixmap()
+    if pixmap.isNull():
+        image.setText("Image not downloaded")
+    else:
+        image.setPixmap(pixmap.scaled(820, 520, Qt.AspectRatioMode.KeepAspectRatio,
+                                      Qt.TransformationMode.SmoothTransformation))
+    layout.addWidget(image)
+    form = form_layout()
+    heading = photo.get("heading")
+    rows = [("Captured", (photo.get("captured") or "Unknown").replace("T", " ")[:19]),
+            ("Heading", f"{heading:.0f}° from north" if isinstance(heading, (int, float)) else "Not reported"),
+            ("Position", f"{photo['lat']:.6f}, {photo['lon']:.6f}"
+             + (f" · ±{photo['horizontal_accuracy_m']:g} m reported" if photo.get("horizontal_accuracy_m") else "")),
+            ("Camera", photo.get("camera") or "Not reported"),
+            ("Licence", photo.get("licence") or "Unknown"),
+            ("Source", photo.get("instance") or "Panoramax")]
+    for label, value in rows:
+        field = QLabel(str(value))
+        field.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        field.setWordWrap(True)
+        form.addRow(label, field)
+    layout.addLayout(form)
+    layout.addWidget(note(f"{STREET_ATTRIBUTION}. Photograph by {photo.get('producer') or 'a Panoramax contributor'}.",
+                          "faint"))
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    buttons.rejected.connect(dialog.reject)
+    if photo.get("instance"):
+        open_button = QPushButton("Open on Panoramax")
+        buttons.addButton(open_button, QDialogButtonBox.ButtonRole.ActionRole)
+        open_button.clicked.connect(lambda: QDesktopServices.openUrl(
+            QUrl(f"https://api.panoramax.xyz/#focus=pic&pic={photo['id']}")))
+    layout.addWidget(buttons)
+    dialog.exec()
+
+
+def attribution_dialog(parent, rows):
+    """List every data source with provider, licence and attribution."""
+    dialog, layout = form_dialog(parent, "Data sources", "Data sources and attribution",
+                                 "Include these attributions wherever the scene, renders or exports are shared.")
+    dialog.setMinimumSize(760, 420)
+    table = QTreeWidget()
+    table.setObjectName("attributions")
+    table.setColumnCount(4)
+    table.setHeaderLabels(["Data", "Provider", "Licence", "Attribution"])
+    table.setRootIsDecorated(False)
+    table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+    table.setWordWrap(True)
+    for row in rows:
+        item = QTreeWidgetItem([str(value) for value in row])
+        for column, value in enumerate(row):
+            item.setToolTip(column, str(value))
+        table.addTopLevelItem(item)
+    header = table.header()
+    header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+    header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+    layout.addWidget(table, 1)
+    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
+    copy = QPushButton("Copy attributions")
+    buttons.addButton(copy, QDialogButtonBox.ButtonRole.ActionRole)
+
+    def copy_text():
+        lines = sorted({f"{row[1]} — {row[3]} ({row[2]})" for row in rows})
+        QGuiApplication.clipboard().setText("\n".join(lines))
+    copy.clicked.connect(copy_text)
+    buttons.rejected.connect(dialog.reject)
+    layout.addWidget(buttons)
+    if not rows:
+        layout.insertWidget(2, note("No data has been imported yet.", "muted"))
+    dialog.exec()

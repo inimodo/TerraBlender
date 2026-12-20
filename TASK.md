@@ -73,7 +73,7 @@ Use provider adapters, caching, rate limits and coverage checks. Support finishe
 - [x] **M2 — Source view:** Map region selection, terrain loading, low-LoD buildings, top-down and fly camera, selection and status colors.
 - [x] **M3 — Output view:** Individual building geometry generation, .blend assembly, GLB export, preview from Blender meshes and materials, output sync, per-building updates and regeneration.
 - [ ] **M4 — Data adapters:** Download/cache open building, terrain, orthophoto and street imagery; align coordinates and report coverage.
-  - Implemented cached OSM buildings and Mapzen elevation downloads, multi-raster import, alignment and map coverage outlines. Next add downloaded orthophotos and street imagery with provider attribution.
+  - Implemented cached OSM buildings, Mapzen elevation, orthophoto (basemap.at, Sentinel-2 cloudless 2016, custom XYZ) and Panoramax street-imagery downloads with provider licences and an attribution list, multi-raster import, alignment, map coverage outlines and per-building street-photo coverage. Remaining: live verification of Overpass and Mapzen with network access, and a national DEM provider for 1 m terrain downloads.
 - [ ] **M5 — Photographic façades:** Camera matching, visibility ranking, Texture2LoD3 integration and high-resolution texture projection; validate on a street of 10–20 buildings.
 - [ ] **M6 — Game detail:** Local AI segmentation, window/door/balcony geometry, PBR materials, roof textures, missing-detail completion, LODs and collision meshes.
 - [ ] **M7 — City scale:** Roads, vegetation, street furniture, geographic tiles, multi-GPU scheduling, recovery and large-area performance.

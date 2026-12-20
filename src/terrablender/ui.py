@@ -19,8 +19,9 @@ from PySide6.QtWidgets import (
     QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolBar,
     QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
+import numpy as np
 from pyproj import Transformer
-from shapely.geometry import box
+from shapely.geometry import Point, box, shape
 from shapely.ops import unary_union
 
 from . import __version__, dialogs, theme
@@ -28,10 +29,13 @@ from .geo import Region, WGS84, local_geometry
 from .heights import vertical_setting
 from .project import JOB_LABELS, Project
 from .region_picker import RegionPicker
+from .street_imagery import ATTRIBUTION as STREET_ATTRIBUTION, area_km2
 from .system import background_flags, find_blender
 from .terrain import TERRAIN_DETAIL, geographic_bounds
 from .theme import COLORS, dot, icon
 from .viewport import STATUS_COLORS, SceneLoader, Viewport
+
+PHOTO_RADIUS_M = 40.0
 
 
 JOB_STATE_COLORS = {
@@ -156,6 +160,7 @@ class MainWindow(QMainWindow):
         self.create_status_bar()
         for view in (self.source, self.output):
             view.picked.connect(self.select_in_view)
+        self.source.photo_picked.connect(lambda photo: dialogs.photo_dialog(self, self.project, photo))
         self.source.camera_changed.connect(lambda camera: self.sync_camera(self.output, camera))
         self.output.camera_changed.connect(lambda camera: self.sync_camera(self.source, camera))
         self.restore_layout()
@@ -192,6 +197,12 @@ class MainWindow(QMainWindow):
                                                    "terrain", None, "Import elevation rasters in metres")
         self.import_photo_action = self.action("Orthophoto GeoTIFF…", lambda: self.import_dialog("import_raster", "orthoimage"),
                                                "photo", None, "Import aerial imagery")
+        self.download_actions = {
+            intent: self.action(label + "…", lambda intent=intent: self.choose_area(intent), icon_name, None, tip)
+            for intent, (label, tip), icon_name in zip(RegionPicker.DOWNLOADS, RegionPicker.DOWNLOADS.values(),
+                                                         ("buildings", "terrain", "photo", "camera"))}
+        self.attribution_action = self.action("Data sources and attribution…", self.show_attributions, "source",
+                                              None, "Providers, licences and required attributions")
         self.settings_action = self.action("Project settings…", self.edit_settings, "settings", "Ctrl+,",
                                            "Processing, terrain detail and material defaults")
         self.generate_action = self.action("Generate selected…", lambda: self.generation_dialog("all"), "generate",
@@ -217,7 +228,8 @@ class MainWindow(QMainWindow):
         self.link_action.setChecked(True)
         self.link_action.setToolTip("Move both views together")
         self.layer_actions = {}
-        for layer, text in (("terrain", "Show terrain"), ("buildings", "Show buildings")):
+        for layer, text in (("terrain", "Show terrain"), ("buildings", "Show buildings"),
+                            ("photos", "Show street photos")):
             action = QAction(text, self)
             action.setCheckable(True)
             action.setChecked(True)
@@ -246,6 +258,11 @@ class MainWindow(QMainWindow):
         data.addSeparator()
         data.addActions([self.import_buildings_action, self.import_elevation_action, self.import_photo_action])
         data.addSeparator()
+        downloads = data.addMenu(icon("download"), "Download open data")
+        downloads.addActions(list(self.download_actions.values()))
+        data.addSeparator()
+        data.addAction(self.attribution_action)
+        data.addSeparator()
         data.addActions([self.heights_action, self.rebuild_terrain_action])
         build = bar.addMenu("&Generate")
         build.addAction(self.generate_action)
@@ -259,7 +276,7 @@ class MainWindow(QMainWindow):
         self.view_menu.addSeparator()
         self.view_menu.addActions([self.select_all_action, self.clear_selection_action])
         help_menu = bar.addMenu("&Help")
-        help_menu.addActions([self.docs_action, self.logs_action])
+        help_menu.addActions([self.docs_action, self.attribution_action, self.logs_action])
         help_menu.addSeparator()
         help_menu.addAction(self.about_action)
         self.update_recent_menu()
@@ -292,6 +309,16 @@ class MainWindow(QMainWindow):
         menu.addActions([self.import_buildings_action, self.import_elevation_action, self.import_photo_action])
         self.import_button.setMenu(menu)
         toolbar.addWidget(self.import_button)
+        self.download_button = QToolButton()
+        self.download_button.setText("Download")
+        self.download_button.setIcon(icon("download"))
+        self.download_button.setToolTip("Download open buildings, elevation, orthophotos or street imagery")
+        self.download_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.download_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        download_menu = QMenu(self.download_button)
+        download_menu.addActions(list(self.download_actions.values()))
+        self.download_button.setMenu(download_menu)
+        toolbar.addWidget(self.download_button)
         toolbar.addSeparator()
         self.toolbar_generate = QToolButton()
         self.toolbar_generate.setObjectName("primaryTool")
@@ -410,7 +437,9 @@ class MainWindow(QMainWindow):
         layers = tool_button("layers", "Layers")
         layers.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(layers)
-        for layer, text in (("terrain", "Terrain"), ("buildings", "Buildings")):
+        layers_available = (("terrain", "Terrain"), ("buildings", "Buildings")) + (
+            (("photos", "Street photos"),) if view.source else ())
+        for layer, text in layers_available:
             action = menu.addAction(text)
             action.setCheckable(True)
             action.setChecked(True)
@@ -625,6 +654,7 @@ class MainWindow(QMainWindow):
         self.notice.hide()
         for view in (self.source, self.output):
             view.set_scene([], {}, None)
+        self.source.set_photos([], None)
         self.stack.setCurrentIndex(1)
         self.crs_badge.setText(f"{project.settings()['crs']} · metres" if project.settings()["crs"]
                                else "CRS set on first import")
@@ -649,7 +679,7 @@ class MainWindow(QMainWindow):
             view.frame(self.scene.bounds if self.scene else None)
 
     # ------------------------------------------------------------------ data
-    def choose_area(self):
+    def choose_area(self, intent=None):
         if not self.project:
             return
         settings = self.project.settings()
@@ -660,9 +690,19 @@ class MainWindow(QMainWindow):
             to_geo = Transformer.from_crs(settings["crs"], WGS84, always_xy=True)
             bounds = list(to_geo.transform_bounds(west + x, south + y, east + x, north + y))
         coverage = self.project.state("terrain", {}).get("coverage", [])
-        picker = RegionPicker(bounds, self, coverage=coverage)
+        picker = RegionPicker(bounds, self, coverage=coverage, intent=intent)
         if picker.exec() == QDialog.DialogCode.Accepted:
-            if picker.action in {"download", "elevation"}:
+            if picker.action == "orthophoto":
+                choice = dialogs.orthophoto_dialog(self, picker.bounds)
+                if choice:
+                    self.guarded(lambda: self.project.set_region(picker.bounds))
+                    self.enqueue("fetch_orthophoto", {"bounds": picker.bounds, **choice})
+            elif picker.action == "street":
+                choice = dialogs.street_imagery_dialog(self, area_km2(Region(*picker.bounds)))
+                if choice:
+                    self.guarded(lambda: self.project.set_region(picker.bounds))
+                    self.enqueue("fetch_street_imagery", {"bounds": picker.bounds, **choice})
+            elif picker.action in {"download", "elevation"}:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
                 self.enqueue("fetch_osm" if picker.action == "download" else "fetch_elevation",
                              {"bounds": picker.bounds})
@@ -846,13 +886,17 @@ class MainWindow(QMainWindow):
         statuses = {identity: row["display_status"] for identity, row in self.buildings.items()}
         self.source.set_scene(scene.source, statuses, scene.bounds)
         self.output.set_scene(scene.output, statuses, scene.bounds)
+        self.source.set_photos(scene.photos, scene.photo_positions)
         if frame:
             self.source.frame(scene.bounds)
             self.output.frame(scene.bounds)
         self.rebuild_building_list()
         generated = sum(bool(row["active_version"]) for row in scene.buildings)
-        self.status_counts.setText(f"{len(self.buildings)} buildings · {generated} generated")
-        self.status_counts.setVisible(bool(self.buildings))
+        counts = f"{len(self.buildings)} buildings · {generated} generated"
+        if scene.photos:
+            counts += f" · {len(scene.photos)} street photos"
+        self.status_counts.setText(counts)
+        self.status_counts.setVisible(bool(self.buildings or scene.photos))
         settings = self.project.settings()
         self.crs_badge.setText(f"{settings['crs']} · metres" if settings["crs"] else "CRS set on first import")
         info = scene.terrain_info
@@ -945,6 +989,10 @@ class MainWindow(QMainWindow):
                     ("Licence", metadata["licence"])]
             if metadata.get("attribution"):
                 rows.append(("Attribution", metadata["attribution"]))
+            nearby = self.nearby_photos(row)
+            if nearby is not None:
+                rows.append(("Street photos", f"{nearby} within {PHOTO_RADIUS_M:g} m" if nearby
+                             else f"None within {PHOTO_RADIUS_M:g} m"))
             vertical = vertical_setting(metadata)
             if row["surfaces"] and vertical["mode"] != "source":
                 rows.append(("Height reference", dialogs.VERTICAL_MODES[vertical["mode"]]
@@ -1062,11 +1110,12 @@ class MainWindow(QMainWindow):
 
     def update_actions(self):
         has_project = self.project is not None
-        for control in (self.import_button, self.export_button):
+        for control in (self.import_button, self.export_button, self.download_button):
             control.setEnabled(has_project)
         for action in (self.area_action, self.settings_action, self.import_buildings_action,
                        self.import_elevation_action, self.import_photo_action, self.assemble_action,
-                       self.files_action, self.logs_action):
+                       self.files_action, self.logs_action, self.attribution_action,
+                       *self.download_actions.values()):
             action.setEnabled(has_project)
         has_terrain = bool(has_project and self.scene and self.scene.terrain_info)
         self.rebuild_terrain_action.setEnabled(has_terrain)
@@ -1108,6 +1157,40 @@ class MainWindow(QMainWindow):
     def show_project_files(self):
         if self.project:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.project.path)))
+
+    def nearby_photos(self, row):
+        positions = self.scene.photo_positions if self.scene else None
+        if positions is None or not len(positions):
+            return None
+        footprint = shape(json.loads(row["footprint"]))
+        candidates = (np.abs(positions[:, 0] - footprint.centroid.x) < 500) & \
+                     (np.abs(positions[:, 1] - footprint.centroid.y) < 500)
+        return sum(footprint.distance(Point(x, y)) <= PHOTO_RADIUS_M for x, y in positions[candidates, :2])
+
+    def show_attributions(self):
+        if not self.project:
+            return
+        kinds = {"elevation": "Elevation", "orthoimage": "Orthophoto", "buildings": "Buildings"}
+        rows = []
+        with self.project.connect() as connection:
+            for source in connection.execute("SELECT kind, provider, metadata FROM sources ORDER BY imported"):
+                metadata = json.loads(source["metadata"])
+                attribution = metadata.get("attribution")
+                if isinstance(attribution, dict):
+                    attribution = attribution.get("attribution")
+                rows.append((f"{kinds.get(source['kind'], source['kind'].title())} · "
+                             f"{metadata.get('filename', '')}".rstrip(" ·"),
+                             source["provider"], metadata.get("licence", "Unspecified"),
+                             attribution or "—"))
+        street = self.project.state("street_imagery")
+        if street:
+            for relative in street.get("catalogues", []):
+                path = self.project.file(relative)
+                if path.is_file():
+                    report = json.loads(path.read_text(encoding="utf-8"))
+                    rows.append((f"Street imagery · {report['downloaded']} photographs", report["provider"],
+                                 ", ".join(report["licences"]) or "—", STREET_ATTRIBUTION))
+        dialogs.attribution_dialog(self, rows)
 
     def about(self):
         blender = find_blender() or "not found"

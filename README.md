@@ -69,7 +69,24 @@ Use the middle mouse button to pan and the wheel to zoom in either 3D view. Righ
 
 Terrain uses smooth normals, hillshading from the north-west and the orthophoto as a mipmapped texture. Without an orthophoto, terrain uses hypsometric colouring. Views use 4× multisampling when the graphics driver supports it.
 
-**Choose area → Download elevation** retrieves Mapzen Terrain Tiles at zoom 12 and caches the source tiles and cropped elevation GeoTIFF inside the project. Each request can cover up to 16 tiles. Live downloads require access to `elevation-tiles-prod.s3.amazonaws.com`. Blue outlines on the area map show the bounds of published raster sources. [Dataset and attribution](https://registry.opendata.aws/terrain-tiles/)
+### Download open data
+
+**Download** in the toolbar, **Data → Download open data** or the **Download** menu in the area picker opens the map. Choose the area, then confirm. Downloads run as jobs, are cached under `data/` in the project and are reused for the same area.
+
+| Data | Provider | Licence | Limits |
+| --- | --- | --- | --- |
+| Buildings | OpenStreetMap through Overpass (`overpass-api.de`) | ODbL | 25 km² |
+| Elevation | [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), zoom 12 (`elevation-tiles-prod.s3.amazonaws.com`) | Attribution per source | 16 tiles |
+| Orthophoto | [basemap.at](https://basemap.at) Orthofoto, Austria, about 0.3 m (`mapsneu.wien.gv.at`) | CC BY 4.0 | 1,024 tiles, terrain-detail texture limit |
+| Orthophoto | [Sentinel-2 cloudless 2016](https://s2maps.eu) by EOX, worldwide, 10 m (`tiles.maps.eox.at`) | CC BY 4.0 | as above |
+| Orthophoto | Custom XYZ tile template you enter, with its licence | as entered | as above |
+| Street imagery | [Panoramax](https://panoramax.fr) federation (`api.panoramax.xyz` and the instances that host the photos) | CC BY-SA 4.0 and other open licences | 4 km², 2,000 photos |
+
+Orthophotos are mosaicked at the finest zoom level that fits the texture limit of the current **terrain detail**. They become an orthophoto source of the terrain, like an imported GeoTIFF. Tiles the provider does not have stay transparent. Later Sentinel-2 cloudless years are non-commercial and are not offered.
+
+Street imagery keeps each photograph's reported position, heading, capture time, camera, accuracy and licence. Photographs under licences other than CC BY-SA, CC BY, CC0, Etalab or ODbL are skipped. Choose thumbnails, standard 2,048 px images or originals. The source view shows camera positions as blue markers with a heading wedge. Click a marker to view the photograph, its metadata and a link to Panoramax. Each building's properties list the number of photographs within 40 m. Use **Layers → Street photos** to hide the markers.
+
+**Data → Data sources and attribution** lists every source's provider, licence and required attribution, and copies them for reuse. Blue outlines on the area map show the bounds of published raster sources.
 
 The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer with a reduced terrain grid. To measure repaint time on your machine, run `python benchmarks/viewport.py --size 2048` in the project environment. Add `--software` to compare the fallback. Use a lower terrain detail on integrated graphics.
 
@@ -77,7 +94,7 @@ The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory 
 
 Footprint generation currently produces flat-roof extrusions. Source heights, estimates from tagged levels, user-authorized fallback heights and procedural façade details carry distinct provenance. CityGML imports use the supplied surfaces where available. Terrain with missing samples retains gaps. The application preserves previously published assets if a job fails and keeps original downloads and imports under `data/`.
 
-GIS imports, building generation and Blender jobs run on the CPU. Street-image acquisition, Texture2LoD3 integration, photographic texturing, AI reconstruction, production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
+GIS imports, building generation and Blender jobs run on the CPU. Street photographs are downloaded and placed but not yet projected onto façades. Texture2LoD3 integration, photographic texturing, AI reconstruction, production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
 
 ## Validate
 

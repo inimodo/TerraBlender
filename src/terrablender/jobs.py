@@ -15,9 +15,11 @@ from . import generation
 from .elevation_provider import download_elevation, ATTRIBUTION
 from .generation import Blender, Cancelled
 from .geo import Region
+from .imagery_provider import download_orthophoto
 from .project import Project, now
 from .providers import download_osm, import_buildings
-from .terrain import import_raster, make_terrain, source_lists
+from .street_imagery import download_street_imagery
+from .terrain import detail_limits, import_raster, make_terrain, source_lists
 
 
 def file_digest(path: Path) -> str:
@@ -162,12 +164,23 @@ class Worker:
                     asset = generation.build(self.project, job, blender)
                     check_cancel()
                     self.publish(job, blender, asset=asset, message="Building and scene saved")
-                case "import_raster" | "fetch_elevation":
+                case "import_raster" | "fetch_elevation" | "fetch_orthophoto":
                     if job["kind"] == "fetch_elevation":
                         self.job_progress(job_id, "Downloading elevation tiles")
                         path, attribution = download_elevation(self.project, payload["bounds"], check_cancel)
                         payload = {"kind": "elevation", "path": str(path), "attribution": attribution,
                                    "licence": ATTRIBUTION}
+                    elif job["kind"] == "fetch_orthophoto":
+                        self.job_progress(job_id, "Downloading orthophoto tiles")
+                        _, pixel_limit = detail_limits(self.project.settings())
+                        path, attribution = download_orthophoto(
+                            self.project, payload["bounds"], payload.get("provider", "basemap-at"), check_cancel,
+                            max_pixels=pixel_limit, custom=payload.get("custom"),
+                            progress=lambda message: self.job_progress(job_id, message))
+                        licence = attribution.pop("licence", None) or (
+                            payload["custom"]["licence"] if payload.get("custom") else "")
+                        payload = {"kind": "orthoimage", "path": str(path), "attribution": attribution,
+                                   "licence": licence}
                     self.job_progress(job_id, "Aligning raster to project CRS")
                     source_id = import_raster(self.project, Path(payload["path"]), payload["kind"], payload.get("licence", ""),
                                               payload.get("bounds"), payload.get("attribution"))
@@ -184,6 +197,21 @@ class Worker:
                     blender.run("terrain", directory=str(directory), geometry=geometry)
                     record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
                     self.publish(job, blender, terrain=record, message="Terrain and scene saved")
+                case "fetch_street_imagery":
+                    self.job_progress(job_id, "Searching street imagery")
+                    catalogue, report = download_street_imagery(
+                        self.project, payload["bounds"], check_cancel, size=payload.get("size", "sd"),
+                        progress=lambda message: self.job_progress(job_id, message))
+                    previous = self.project.state("street_imagery", {"catalogues": []})
+                    relative = self.project.relative(catalogue)
+                    catalogues = [item for item in previous["catalogues"] if item != relative] + [relative]
+                    self.project.set_state("street_imagery", {"catalogues": catalogues, "last": report})
+                    message = f"{report['downloaded']} of {report['pictures']} photographs saved"
+                    if report["failed"]:
+                        message += f", {report['failed']} unavailable"
+                    if report["skipped_licence"]:
+                        message += f", {report['skipped_licence']} skipped (licence)"
+                    self.finish(job_id, "succeeded", message)
                 case "rebuild_terrain":
                     previous = self.project.state("terrain")
                     if not previous:

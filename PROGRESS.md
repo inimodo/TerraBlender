@@ -15,3 +15,9 @@
 - Eight tests passed with Python 3.12 and Blender 4.3.2. The tests verified project reopening, queue control, CityGML surfaces, desktop selection, georeferenced terrain with a packed orthophoto, and independent material regeneration. Failure testing confirmed that the previous Blender scene and valid assets survived a failed job. The package wheel built successfully.
 - The Cloud proxy denied the Overpass endpoint. The environment draft contains the install and startup instructions and the required hostname for review. Cloud's QtWebEngine sandbox rejected the WebGL renderer during a separate probe. The tested offline software map remains available.
 - Next, validate a live Overpass import after the environment policy is updated. Continue M4 with additional providers and street imagery. Photographic façades, local AI, GPU scheduling, production LODs and Unity validation remain on the project plan.
+
+## 2026-12-20 — Windows launcher
+
+- Added `start.bat` to find or install Python and Blender, install the project's Python dependencies into `.venv`, and launch TerraBlender. Later launches reuse the environment when its dependencies are current. Added Windows line-ending configuration in `.gitattributes` and usage instructions in `README.md`.
+- Verified Windows x64 wheel resolution for Python 3.14 and the Python and Blender package IDs in the official Windows Package Manager manifests. Checked the launcher probes, CLI entry point and installed dependencies in Cloud. All eight application tests passed.
+- A native Windows run remains to be verified, including automatic installation through Windows Package Manager on a fresh machine.

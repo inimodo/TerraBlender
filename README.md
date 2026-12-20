@@ -8,7 +8,17 @@ TerraBlender is a Python desktop application for turning geographic building and
 
 ## Install and start
 
-Use Python 3.11 or later and Blender 4.3 or later. Make `blender` available on `PATH` or set `TERRABLENDER_BLENDER` to its executable. On Linux, launch from a graphical session with Qt's platform dependencies installed.
+### Windows
+
+Double-click `start.bat` in the complete TerraBlender folder. It uses Windows Package Manager (`winget`) to install Python 3.14 and Blender when compatible installations are missing. It installs the Python dependencies into `.venv` and opens TerraBlender. The first run needs internet access and Windows may ask for permission to install Blender. Later launches reuse the environment when the dependencies are current.
+
+If `winget` is unavailable, install 64-bit Python 3.11 or later and Blender 4.3 or later first. You can set `TERRABLENDER_BLENDER` to `blender.exe` at a custom location. [Python for Windows](https://www.python.org/downloads/windows/) · [Blender](https://www.blender.org/download/)
+
+To reopen a project from Command Prompt, run `start.bat "C:\Projects\My Town"`.
+
+### Linux
+
+Use Python 3.11 or later and Blender 4.3 or later. Make `blender` available on `PATH` or set `TERRABLENDER_BLENDER` to its executable. Launch from a graphical session with Qt's platform dependencies installed.
 
 ```bash
 python3 -m venv .venv
@@ -17,7 +27,7 @@ python -m pip install -e '.[test]'
 terrablender
 ```
 
-On Windows, activate the environment with `.venv\Scripts\Activate.ps1` in PowerShell. To reopen a specific project, run `terrablender /path/to/project`.
+To reopen a specific project, run `terrablender /path/to/project`.
 
 ## Build a scene
 

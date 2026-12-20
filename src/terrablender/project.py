@@ -121,6 +121,7 @@ class Project:
                 "wall_color": "#b0a18c",
                 "roof_color": "#66534c",
                 "facade_details": False,
+                "photo_facades": False,
             },
         })
         return project

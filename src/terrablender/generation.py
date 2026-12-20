@@ -13,6 +13,7 @@ from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
 from .heights import building_shift, shifted
+from .photo_facades import summary as photo_summary, texture_building
 from .project import Project, write_json
 from .system import NO_WINDOW, find_blender
 from .terrain import elevation_at, load_grid
@@ -79,9 +80,9 @@ class Blender:
 
 
 def generation_options(project: Project, building: dict, stage: str, changes: dict) -> dict:
-    if stage not in {"all", "geometry", "materials", "details"}:
+    if stage not in {"all", "geometry", "materials", "details", "photos"}:
         raise ValueError("Choose a supported generation stage.")
-    defaults = project.settings()["generation"]
+    defaults = {"photo_facades": False, **project.settings()["generation"]}
     existing = json.loads(building["asset_settings"]) if building.get("asset_settings") else {}
     if stage in {"materials", "details"}:
         if not existing:
@@ -90,6 +91,8 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
         options = {**existing, **{key: changes[key] for key in fields if key in changes}}
     else:
         options = {**defaults, **{key: value for key, value in existing.items() if key in defaults}, **changes}
+        if stage == "photos":
+            options["photo_facades"] = True
         footprint = shape(json.loads(building["footprint"]))
         sample = footprint.representative_point()
         grid = load_grid(project)
@@ -127,6 +130,24 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
     return options
 
 
+def photo_geometry(project, building, data, footprint, options, directory, check_cancel):
+    """Add photographed façade materials and UVs to the mesh data; record what was used."""
+    result = texture_building(project, building, data, footprint, options, directory, load_grid(project),
+                              check_cancel)
+    report = result["report"]
+    write_json(directory / "facade_photos.json", report)
+    textured = report.get("textured_facades", [])
+    options = {**options, "photo_report": {
+        "summary": photo_summary(report), "textured_facades": len(textured), "facades": report["facades"],
+        "photos": sorted(report.get("photos", {})), "report": project.relative(directory / "facade_photos.json"),
+        "refined_poses": sum(1 for pose in report.get("photos", {}).values() if pose["refinement"]["accepted"]),
+        "measured_tilts": sum(1 for pose in report.get("photos", {}).values() if "tilt" in pose["refinement"]),
+    }}
+    if "materials" in result:
+        data = {**data, "roles": result["roles"], "face_uv": result["face_uv"], "materials": result["materials"]}
+    return data, options
+
+
 def build(project: Project, job: dict, blender: Blender) -> dict:
     with project.connect() as connection:
         row = connection.execute("""
@@ -160,13 +181,18 @@ def build(project: Project, job: dict, blender: Blender) -> dict:
         geometry = (measured_surfaces(shifted(json.loads(building["surfaces"]), options.get("vertical_shift", 0.0)))
                     if building["surfaces"]
                     else extrusion(footprint, options["base_z"], options["height"]))
+    data = geometry.data() if geometry else None
+    if data and options.get("photo_facades"):
+        data, options = photo_geometry(project, building, data, footprint, options, directory, blender.check_cancel)
+    elif not reuse:
+        options.pop("photo_report", None)
     details = None
     if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials":
         details = facade_panels(footprint, options["base_z"], options["height"]).data()
     blender.run("asset", building={"id": building["id"], "name": building["name"], "provenance": provenance},
                 stage=stage, options=options, directory=str(directory), details=details,
                 previous_asset=str(project.file(building["asset_path"]) / "building.blend") if reuse else None,
-                geometry=geometry.data() if geometry else None)
+                geometry=data)
     for filename in ("building.blend", "building.glb", "preview.json"):
         artifact = directory / filename
         if not artifact.is_file() or not artifact.stat().st_size:

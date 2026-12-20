@@ -15,9 +15,13 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
+import numpy as np
 from PIL import Image
+from pyproj import Transformer
 
+from .geo import WGS84
 from .project import write_json
+from .terrain import elevation_at
 from .tiles import USER_AGENT, check_region, fetch_parallel, store_tile
 
 SEARCH = "https://api.panoramax.xyz/api/search"
@@ -50,13 +54,27 @@ def picture_record(feature: dict) -> dict | None:
     links = {link.get("rel"): link.get("href") for link in feature.get("links", [])}
     camera = properties.get("pers:interior_orientation") or {}
     lon, lat = geometry["coordinates"][:2]
+    exif = properties.get("exif") or {}
+    field_of_view, fov_source = camera.get("field_of_view"), "Panoramax camera metadata"
+    projection = "equirectangular" if field_of_view == 360 or str(
+        exif.get("Xmp.GPano.ProjectionType", "")).lower() == "equirectangular" else "perspective"
+    if projection == "perspective" and not field_of_view:
+        try:
+            # 35 mm-equivalent focal length from EXIF, across the 36 mm long side.
+            focal = float(str(exif.get("Exif.Photo.FocalLengthIn35mmFilm", "")).split("/")[0])
+            field_of_view, fov_source = round(2 * math.degrees(math.atan(18 / focal)), 2), "EXIF 35 mm focal length"
+        except (ValueError, ZeroDivisionError):
+            field_of_view, fov_source = None, None
     return {
         "id": feature["id"], "lon": float(lon), "lat": float(lat),
         "heading": properties.get("view:azimuth"), "captured": properties.get("datetime"),
         "licence": licence, "licence_url": links.get("license"),
         "producer": properties.get("geovisio:producer"), "instance": links.get("via"),
         "collection": feature.get("collection"),
-        "field_of_view": camera.get("field_of_view"), "camera": " ".join(
+        "field_of_view": 360 if projection == "equirectangular" else field_of_view,
+        "field_of_view_source": fov_source if field_of_view else None, "projection": projection,
+        "pitch": properties.get("pers:pitch") or 0.0, "roll": properties.get("pers:roll") or 0.0,
+        "camera": " ".join(
             part for part in (camera.get("camera_manufacturer"), camera.get("camera_model")) if part) or None,
         "horizontal_accuracy_m": properties.get("quality:horizontal_accuracy"),
         "assets": {name: asset["href"] for name, asset in (feature.get("assets") or {}).items()
@@ -156,3 +174,21 @@ def merge_catalogues(project, paths) -> list[dict]:
                 if picture.get("image"):
                     pictures[picture["id"]] = picture
     return list(pictures.values())
+
+
+def photo_positions(pictures, settings, grid):
+    """Local x, y, ground z and heading (radians, NaN if unreported) of each photograph."""
+    if not pictures or not settings.get("crs"):
+        return np.zeros((0, 4), dtype=np.float64)
+    transformer = Transformer.from_crs(WGS84, settings["crs"], always_xy=True)
+    origin_x, origin_y, _ = settings["origin"]
+    xs, ys = transformer.transform([p["lon"] for p in pictures], [p["lat"] for p in pictures])
+    result = np.zeros((len(pictures), 4), dtype=np.float64)
+    result[:, 0] = np.asarray(xs) - origin_x
+    result[:, 1] = np.asarray(ys) - origin_y
+    for index, (x, y) in enumerate(result[:, :2]):
+        ground = elevation_at(x, y, grid) if grid else None
+        result[index, 2] = ground if ground is not None else np.nan
+    result[:, 3] = [math.radians(p["heading"]) if isinstance(p.get("heading"), (int, float)) else np.nan
+                    for p in pictures]
+    return result

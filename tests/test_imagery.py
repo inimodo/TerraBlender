@@ -11,7 +11,7 @@ from PIL import Image
 from terrablender.imagery_provider import download_orthophoto
 from terrablender.project import Project
 from terrablender.street_imagery import download_street_imagery, merge_catalogues
-from terrablender.viewport import photo_positions
+from terrablender.street_imagery import photo_positions
 
 VIENNA = [16.3700, 48.2070, 16.3712, 48.2078]
 

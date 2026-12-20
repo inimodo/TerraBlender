@@ -27,6 +27,9 @@ from .project import Project, now
 
 OSM_ATTRIBUTION = "© OpenStreetMap contributors (https://www.openstreetmap.org/copyright)"
 OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
+# Public instances tried in order when the main server is unreachable or overloaded.
+OVERPASS_ENDPOINTS = (OVERPASS_ENDPOINT, "https://overpass.kumi.systems/api/interpreter",
+                      "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
 OSM_LIMIT_KM2 = 25
 
 
@@ -259,26 +262,41 @@ def download_osm(project: Project, region: Region, refresh: bool = False) -> Pat
     cached = project.file(f"data/osm/{cache_key}.json")
     if cached.is_file() and not refresh:
         return cached
-    request = urllib.request.Request(
-        OVERPASS_ENDPOINT, data=urllib.parse.urlencode({"data": query}).encode(),
-        headers={"User-Agent": f"TerraBlender/{__version__} (https://github.com/inimodo/TerraBlender)"},
-    )
-    try:
-        with urllib.request.urlopen(request, timeout=50) as response:
-            payload = response.read(64 * 1024 * 1024 + 1)
-    except urllib.error.HTTPError as error:
-        if error.code == 429:
-            raise ValueError("Overpass is rate limiting requests. Wait before retrying or import a local file.") from error
-        raise ValueError(f"Overpass returned HTTP {error.code}. Check network access or import a local file.") from error
-    if len(payload) > 64 * 1024 * 1024:
-        raise ValueError("The Overpass response is too large. Select a smaller area.")
-    document = json.loads(payload)
+    failures = []
+    for endpoint in OVERPASS_ENDPOINTS:
+        request = urllib.request.Request(
+            endpoint, data=urllib.parse.urlencode({"data": query}).encode(),
+            headers={"User-Agent": f"TerraBlender/{__version__} (https://github.com/inimodo/TerraBlender)"},
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=50) as response:
+                payload = response.read(64 * 1024 * 1024 + 1)
+            if len(payload) > 64 * 1024 * 1024:
+                raise ValueError("The Overpass response is too large. Select a smaller area.")
+            try:
+                document = json.loads(payload)
+            except ValueError:
+                failures.append(f"{endpoint.split('/')[2]}: incomplete response")
+                continue
+            break
+        except urllib.error.HTTPError as error:
+            if error.code not in {429, 502, 503, 504}:
+                raise ValueError(f"Overpass returned HTTP {error.code}. Check network access or import a local file.") from error
+            failures.append(f"{endpoint.split('/')[2]}: HTTP {error.code}")
+        except (urllib.error.URLError, TimeoutError, OSError) as error:
+            failures.append(f"{endpoint.split('/')[2]}: {getattr(error, 'reason', error)}")
+    else:
+        if all("429" in failure for failure in failures):
+            raise ValueError("Overpass is rate limiting requests. Wait before retrying or import a local file.")
+        raise ValueError("No Overpass server could be reached (" + "; ".join(failures) + "). "
+                         "Check network access or import a local file.")
     osm_features(document)
     # Keep an immutable copy even when the cached query is refreshed.
     with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as stream:
         stream.write(payload)
         temporary = Path(stream.name)
     temporary.replace(cached)
+    cached.with_suffix(".endpoint").write_text(endpoint, encoding="utf-8")
     return cached
 
 
@@ -324,7 +342,9 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         if crs.is_compound:
             metadata["vertical_crs"] = crs.sub_crs_list[-1].name
     if osm:
-        metadata.update(attribution=OSM_ATTRIBUTION, endpoint=OVERPASS_ENDPOINT, region=region.values() if region else None)
+        recorded = source.with_suffix(".endpoint")
+        endpoint = recorded.read_text(encoding="utf-8").strip() if recorded.is_file() else OVERPASS_ENDPOINT
+        metadata.update(attribution=OSM_ATTRIBUTION, endpoint=endpoint, region=region.values() if region else None)
     rows = []
     for feature in features:
         check_cancel()

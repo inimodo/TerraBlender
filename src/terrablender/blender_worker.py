@@ -20,6 +20,7 @@ def make_material(name, color, role, texture=None):
     material = bpy.data.materials.new(name)
     material.diffuse_color = linear_color(color)
     material["terra_color"] = color
+    material["terrablender_role"] = role
     material.use_nodes = True
     shader = material.node_tree.nodes.get("Principled BSDF")
     shader.inputs["Base Color"].default_value = material.diffuse_color
@@ -28,7 +29,9 @@ def make_material(name, color, role, texture=None):
         node = material.node_tree.nodes.new("ShaderNodeTexImage")
         node.image = bpy.data.images.load(texture, check_existing=True)
         node.image.pack()
+        material["terrablender_texture"] = Path(texture).name
         mix = material.node_tree.nodes.new("ShaderNodeMixRGB")
+        mix.name = "TerraBlender base mix"
         mix.inputs[1].default_value = material.diffuse_color
         material.node_tree.links.new(node.outputs["Alpha"], mix.inputs[0])
         material.node_tree.links.new(node.outputs["Color"], mix.inputs[2])
@@ -47,12 +50,16 @@ def make_mesh(name, geometry, collection, materials):
         material_indices[role] = len(mesh.materials)
         mesh.materials.append(material)
     uv = mesh.uv_layers.new(name="UVMap").data
-    for face, role in zip(mesh.polygons, geometry["roles"]):
+    face_uv = geometry.get("face_uv") or [None] * len(geometry["faces"])
+    for face, role, corners in zip(mesh.polygons, geometry["roles"], face_uv):
         face.material_index = material_indices[role]
-        for loop_index in face.loop_indices:
+        for corner, loop_index in enumerate(face.loop_indices):
             vertex_index = mesh.loops[loop_index].vertex_index
             x, y, z = mesh.vertices[vertex_index].co
-            if geometry.get("uv"):
+            if corners:
+                # Façade texture space: from_pydata keeps each face's corner order.
+                coordinates = corners[corner]
+            elif geometry.get("uv"):
                 coordinates = geometry["uv"][vertex_index]
             elif abs(face.normal.z) > 0.5:
                 coordinates = (x, y)
@@ -87,12 +94,19 @@ def preview(objects, path):
         if obj.type != "MESH":
             continue
         material = obj.data.materials
-        meshes.append({
+        entry = {
             "name": obj.name,
             "vertices": [list(obj.matrix_world @ vertex.co) for vertex in obj.data.vertices],
             "faces": [list(face.vertices) for face in obj.data.polygons],
             "colors": [material[face.material_index].get("terra_color", "#999999") for face in obj.data.polygons],
-        })
+        }
+        textures = [material[face.material_index].get("terrablender_texture") for face in obj.data.polygons]
+        if any(textures) and obj.data.uv_layers:
+            layer = obj.data.uv_layers.active.data
+            entry["textures"] = textures
+            entry["face_uv"] = [[list(layer[index].uv) for index in face.loop_indices] if texture else None
+                                for face, texture in zip(obj.data.polygons, textures)]
+        meshes.append(entry)
     if not meshes:
         raise ValueError("The Blender asset contains no mesh objects.")
     path.write_text(json.dumps(meshes, separators=(",", ":")), encoding="utf-8")
@@ -123,14 +137,23 @@ def build_asset(request):
     collection["terrablender_provenance"] = json.dumps(building["provenance"], ensure_ascii=False)
     collection["terrablender_parameters"] = json.dumps(options, ensure_ascii=False)
     colors = {**COLORS, "wall": options["wall_color"], "roof": options["roof_color"]}
-    if stage in {"all", "geometry"}:
-        materials = {role: make_material(role.title(), colors[role], role)
-                     for role in sorted(set(request["geometry"]["roles"]))}
+    if stage in {"all", "geometry", "photos"}:
+        photo_materials = request["geometry"].get("materials") or {}
+        materials = {}
+        for role in sorted(set(request["geometry"]["roles"])):
+            if role in photo_materials:
+                base = photo_materials[role]["base"]
+                materials[role] = make_material(f"Photo façade {role.split('-')[-1]}", colors[base], base,
+                                                photo_materials[role]["texture"])
+            else:
+                materials[role] = make_material(role.title(), colors[role], role)
         obj = make_mesh(building["name"], request["geometry"], collection, materials)
         obj["terrablender_id"] = identity
         obj["terrablender_part"] = "shell"
         obj["terrablender_height_source"] = options["height_source"]
         obj["terrablender_elevation_source"] = options["elevation_source"]
+        if options.get("photo_report"):
+            obj["terrablender_facade_photos"] = json.dumps(options["photo_report"], ensure_ascii=False)
     elif stage == "materials":
         for obj in collection.objects:
             for material in obj.data.materials:
@@ -140,7 +163,11 @@ def build_asset(request):
                     material["terra_color"] = color
                     material.diffuse_color = linear_color(color)
                     material.node_tree.nodes.get("Principled BSDF").inputs["Base Color"].default_value = material.diffuse_color
-    if stage in {"all", "geometry", "details"}:
+                    mix = material.node_tree.nodes.get("TerraBlender base mix")
+                    if mix:
+                        # Photographed façades show the wall material where no photograph reaches.
+                        mix.inputs[1].default_value = material.diffuse_color
+    if stage in {"all", "geometry", "photos", "details"}:
         for obj in list(collection.objects):
             if obj.get("terrablender_part") == "details":
                 bpy.data.objects.remove(obj, do_unlink=True)
@@ -154,7 +181,8 @@ def build_asset(request):
             obj["terrablender_detail_source"] = "Procedural estimate"
     for obj in collection.objects:
         for material in obj.data.materials:
-            material["terrablender_role"] = material.name.lower().split(".")[0]
+            if "terrablender_role" not in material:
+                material["terrablender_role"] = material.name.lower().split(".")[0]
     bpy.context.view_layer.update()
     save(directory / "building.blend")
     result = bpy.ops.export_scene.gltf(filepath=str(directory / "building.glb"),

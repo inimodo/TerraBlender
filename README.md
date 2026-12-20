@@ -75,7 +75,7 @@ Terrain uses smooth normals, hillshading from the north-west and the orthophoto 
 
 | Data | Provider | Licence | Limits |
 | --- | --- | --- | --- |
-| Buildings | OpenStreetMap through Overpass (`overpass-api.de`) | ODbL | 25 km² |
+| Buildings | OpenStreetMap through Overpass (`overpass-api.de`, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks) | ODbL | 25 km² |
 | Elevation | [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), zoom 12 (`elevation-tiles-prod.s3.amazonaws.com`) | Attribution per source | 16 tiles |
 | Orthophoto | [basemap.at](https://basemap.at) Orthofoto, Austria, about 0.3 m (`mapsneu.wien.gv.at`) | CC BY 4.0 | 1,024 tiles, terrain-detail texture limit |
 | Orthophoto | [Sentinel-2 cloudless 2016](https://s2maps.eu) by EOX, worldwide, 10 m (`tiles.maps.eox.at`) | CC BY 4.0 | as above |
@@ -88,13 +88,26 @@ Street imagery keeps each photograph's reported position, heading, capture time,
 
 **Data → Data sources and attribution** lists every source's provider, licence and required attribution, and copies them for reuse. Blue outlines on the area map show the bounds of published raster sources.
 
+### Photographic façades
+
+After downloading street imagery, select buildings and choose **Generate → Regenerate photographic façades…**. You can also set **Façade photos** to *Project street photographs* in the generation dialog. For each building, TerraBlender:
+
+1. Groups the wall faces into façade planes.
+2. Ranks the photographs within 70 m of each façade by coverage, viewing angle, distance and resolution. Views blocked by neighbouring buildings with known heights are excluded.
+3. Refines each photograph's camera. Pitch and roll are measured from the vanishing point of the photograph's vertical lines. Heading and camera height are matched to the building outlines' edges. A refinement is kept only when the match is clearly better than the reported pose and unique. Otherwise the contributor's heading and position are kept. Eave lines are used only for measured (CityGML) heights.
+4. Projects the best photographs onto each façade at up to 4 cm per texel (2,048 px). The material keeps the wall colour wherever no photograph sees the wall.
+
+Each building version records in `facade_photos.json` the photographs used, their licence and producer, the reported and used camera poses, refinement scores and per-façade coverage. The output view shows the textured façades from the Blender scene. 360° panoramas are supported. Photographs without a heading or field of view are skipped and counted. The projection follows the idea of Texture2LoD3; its code is not included because its licence is not stated.
+
+Projected textures are flat: balconies, statues and anything in front of the wall (people, vehicles, trees) are painted onto the plane. Inaccurate building heights in OpenStreetMap can put roofs or sky into the top of a texture.
+
 The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer with a reduced terrain grid. To measure repaint time on your machine, run `python benchmarks/viewport.py --size 2048` in the project environment. Add `--software` to compare the fallback. Use a lower terrain detail on integrated graphics.
 
 ## Scope and data quality
 
 Footprint generation currently produces flat-roof extrusions. Source heights, estimates from tagged levels, user-authorized fallback heights and procedural façade details carry distinct provenance. CityGML imports use the supplied surfaces where available. Terrain with missing samples retains gaps. The application preserves previously published assets if a job fails and keeps original downloads and imports under `data/`.
 
-GIS imports, building generation and Blender jobs run on the CPU. Street photographs are downloaded and placed but not yet projected onto façades. Texture2LoD3 integration, photographic texturing, AI reconstruction, production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
+GIS imports, building generation, photographic texturing and Blender jobs run on the CPU. AI reconstruction, production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
 
 ## Validate
 

@@ -13,14 +13,12 @@ from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 from shapely import STRtree
-from pyproj import Transformer
 from shapely.geometry import shape
 
 from .gl_view import MeshRenderer, triangle_buffer
 from .geometry import approximate_footprint
-from .geo import WGS84
 from .heights import building_shift, shifted, terrain_mismatch
-from .street_imagery import merge_catalogues
+from .street_imagery import merge_catalogues, photo_positions
 from .terrain import elevation_at, grid_mesh, read_grid
 
 
@@ -75,6 +73,78 @@ class DisplayMesh:
         inclination = normals @ np.array([-0.35, -0.45, 0.82]) / np.where(lengths > 0, lengths, 1)
         shade = np.clip(0.74 + 0.30 * inclination, 0.5, 1.0)
         return cls(identity, xyz, faces, colors, shade, triangle_buffer(xyz, faces, colors, shade))
+
+
+@dataclass
+class TexturedMesh:
+    """Faces of one building that carry a photographed façade texture."""
+
+    building_id: str | None
+    vertices: np.ndarray
+    buffer: np.ndarray          # triangle corners: position, base colour, uv
+    texture: np.ndarray
+    fallback: DisplayMesh
+    kind = "textured"
+    colors = ()
+
+    @classmethod
+    def create(cls, identity, vertices, faces, colors, corner_uv, texture_path):
+        with Image.open(texture_path) as picture:
+            texture = np.asarray(picture.convert("RGBA"))
+        flat = DisplayMesh.create(identity, {"vertices": vertices, "faces": faces}, colors)
+        rows = []
+        for index, (face, uv) in enumerate(zip(faces, corner_uv)):
+            palette = np.frombuffer(bytes.fromhex(colors[index][1:]), dtype=np.uint8) / 255 * flat.shade[index]
+            for corner in range(1, len(face) - 1):
+                for k in (0, corner, corner + 1):
+                    rows.append((*vertices[face[k]], *palette, *uv[k]))
+        buffer = np.asarray(rows, dtype=np.float32).reshape(-1, 3, 8)
+        # Software fallback: each face takes the mean colour of its covered texels.
+        height, width = texture.shape[:2]
+        fallback_colors = []
+        for index, uv in enumerate(corner_uv):
+            uv = np.asarray(uv)
+            x0, x1 = (np.clip([uv[:, 0].min(), uv[:, 0].max()], 0, 1) * (width - 1)).astype(int)
+            y0, y1 = (np.clip([1 - uv[:, 1].max(), 1 - uv[:, 1].min()], 0, 1) * (height - 1)).astype(int)
+            patch = texture[y0:y1 + 1:4, x0:x1 + 1:4].reshape(-1, 4)
+            covered = patch[patch[:, 3] > 127, :3]
+            fallback_colors.append("#%02x%02x%02x" % tuple(covered.mean(axis=0).astype(int)) if len(covered)
+                                   else colors[index])
+        fallback = DisplayMesh.create(identity, {"vertices": vertices, "faces": faces}, fallback_colors)
+        return cls(identity, np.asarray(vertices, dtype=np.float64), buffer.reshape(-1, 8), texture, fallback)
+
+    @property
+    def faces(self):
+        return self.fallback.faces
+
+    @property
+    def shade(self):
+        return self.fallback.shade
+
+
+def preview_meshes(identity, entry, directory):
+    """Display meshes for one Blender preview entry, split by façade texture."""
+    textures = entry.get("textures")
+    if not textures:
+        return [DisplayMesh.create(identity, entry, entry["colors"])]
+    meshes = []
+    plain = [index for index, name in enumerate(textures) if not name]
+    if plain:
+        meshes.append(DisplayMesh.create(identity, {"vertices": entry["vertices"],
+                                                    "faces": [entry["faces"][i] for i in plain]},
+                                         [entry["colors"][i] for i in plain]))
+    for name in sorted({name for name in textures if name}):
+        chosen = [index for index, value in enumerate(textures) if value == name]
+        path = directory / "textures" / name
+        if not path.is_file():
+            meshes.append(DisplayMesh.create(identity, {"vertices": entry["vertices"],
+                                                        "faces": [entry["faces"][i] for i in chosen]},
+                                             [entry["colors"][i] for i in chosen]))
+            continue
+        meshes.append(TexturedMesh.create(identity, np.asarray(entry["vertices"], dtype=np.float64),
+                                          [entry["faces"][i] for i in chosen], [entry["colors"][i] for i in chosen],
+                                          [entry["face_uv"][i] for i in chosen], path))
+    return meshes
 
 
 def vertex_normals(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
@@ -167,23 +237,6 @@ class SceneSnapshot:
     photo_positions: np.ndarray | None = None
 
 
-def photo_positions(pictures, settings, grid):
-    """Local x, y, ground z and heading (radians, NaN if unreported) of each photograph."""
-    if not pictures or not settings.get("crs"):
-        return np.zeros((0, 4), dtype=np.float64)
-    transformer = Transformer.from_crs(WGS84, settings["crs"], always_xy=True)
-    origin_x, origin_y, _ = settings["origin"]
-    xs, ys = transformer.transform([p["lon"] for p in pictures], [p["lat"] for p in pictures])
-    result = np.zeros((len(pictures), 4), dtype=np.float64)
-    result[:, 0] = np.asarray(xs) - origin_x
-    result[:, 1] = np.asarray(ys) - origin_y
-    for index, (x, y) in enumerate(result[:, :2]):
-        ground = elevation_at(x, y, grid) if grid else None
-        result[index, 2] = ground if ground is not None else np.nan
-    result[:, 3] = [math.radians(p["heading"]) if isinstance(p.get("heading"), (int, float)) else np.nan
-                    for p in pictures]
-    return result
-
 
 def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
     meshes = []
@@ -274,7 +327,7 @@ class SceneLoader:
                         entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
                         if not entries:
                             raise ValueError("The Blender preview is empty.")
-                        self.cache[key] = [DisplayMesh.create(identity, mesh, mesh["colors"]) for mesh in entries]
+                        self.cache[key] = [part for mesh in entries for part in preview_meshes(identity, mesh, directory)]
                     output.extend(self.cache[key])
             except Exception as error:  # One damaged building must not hide the others.
                 logging.warning("Preview of building %s failed: %s", identity, error)

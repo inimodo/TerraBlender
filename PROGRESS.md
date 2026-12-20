@@ -83,3 +83,57 @@
 - Next:
   - Diagnose the CityGML visibility with the user's data.
   - Then start M5: per-building ranking of street photographs by distance, heading and visibility, followed by camera matching.
+
+## 2026-12-20 — Photographic façades (M5)
+
+- Completed:
+  - **Façade planes:** `facades.py` groups the wall faces of each building mesh into façade planes, using normal angle and plane offset. The footprint decides the outward side, and each plane gets per-corner UVs.
+  - **Cameras:**
+    - Perspective and 360° equirectangular cameras are built from Panoramax metadata.
+    - The field of view comes from the camera metadata, or from the EXIF 35 mm focal length; the source is recorded.
+    - A photo is skipped when it has no heading or field of view.
+  - **Ranking:** photographs are ranked per façade by sampled coverage, incidence angle, distance and pixels per metre. 2D occlusion uses neighbouring building outlines with known heights.
+  - **Camera matching:**
+    - Pitch and roll are measured from the vertical vanishing point, using OpenCV line segments, RANSAC and SVD.
+    - Heading (±10°) and camera height are then searched coarse to fine against the edges of the building outlines.
+    - A refinement is accepted only inside the search range, when clearly better than the reported pose, and when distinct from the runner-up. Otherwise the reported heading and position are kept.
+    - Eave lines are used only for measured (CityGML) heights.
+  - **Projection:** Texture2LoD3-style projection at up to 4 cm per texel and 2,048 px. For each texel, the best unoccluded view wins; texels no photograph sees are transparent and show the wall colour.
+  - **Generation and Blender:**
+    - New generation stage `photos`, and a **Façade photos** option in the generation dialog.
+    - The Blender worker builds "Photo façade" materials with packed textures over the wall colour, and per-corner UVs.
+    - Each version writes `facade_photos.json` with the photos used, their licence and producer, reported and used poses, refinement and coverage.
+  - **Preview:** the output view draws textured façades with a new textured shader. The building properties show a façade-photo summary.
+  - **Data:**
+    - The photo catalogue records projection, field-of-view source, pitch and roll.
+    - `photo_positions` moved into `street_imagery.py`.
+    - Overpass now falls back to `overpass.kumi.systems` and `maps.mail.ru` on errors, and records which endpoint answered.
+- Files:
+  - New: `facades.py`, `photo_facades.py`, `tests/test_facades.py`.
+  - Changed: `street_imagery.py`, `generation.py`, `blender_worker.py`, `gl_view.py`, `viewport.py`, `dialogs.py`, `ui.py`, `project.py`, `providers.py`, `pyproject.toml` (adds `opencv-python-headless`), `tests/test_imagery.py`, `tests/test_workflow.py`, `README.md`, `TASK.md`.
+- Tests:
+  - All 35 passed, with the Blender integration running on the bpy 5.3.1 shim.
+  - New tests on synthetic ray-traced façade photographs cover:
+    - façade orientation and UVs;
+    - ranking with occlusion;
+    - pose refinement from a 4.5° heading error and a 9° pitch error: the pitch error after refinement is under 0.8°, and the projection error falls from 63.6 to 2.5 grey levels;
+    - vanishing-point pitch and roll within 0.6°;
+    - an end-to-end `photos` generation whose GLB embeds the texture and whose output preview is textured.
+- Live validation at Vienna Stephansplatz:
+  - Inputs: 143 OSM buildings and 46 Panoramax photographs. Only 17 photographs have a heading and field of view; 29 iPhone photographs lack a field of view.
+  - The `photos` stage ran for 15 buildings in 26.5 s. Seven buildings received textures, for example Stephansdom (11 façades, 89% mean coverage), Haas-Haus (7) and Zwettlhof (4).
+  - Tilt was measured in every perspective photo used. On the courtyard photo it gave +11.5°, against a reported 2°, and the outline overlay then followed the façade base.
+  - An earlier wrong Domherrenhof texture (sky and street from a spurious −10° pose) is now correct.
+- Known issues:
+  - Textures are flat projections. People, vehicles and street furniture in front of a wall are painted onto it.
+  - OSM heights can put roofs or sky into the top of a texture.
+  - Only one photograph wins per texel: there is no seam blending or exposure matching.
+  - Many crowd-sourced photos lack a field of view and are skipped.
+  - Heading refinement is often rejected on repeating façades, which is conservative by design.
+  - Texture2LoD3's own code (Semantic-SAM, rectification) is not used because its licence is unverified.
+  - CityGML visibility for the user remains open and needs their file and log.
+- Next:
+  - Occluder masking (people, vehicles) on the GPU with an openly licensed segmentation model.
+  - Multi-view blending.
+  - Confirming the CityGML issue with the user's data.
+  - Then M6.

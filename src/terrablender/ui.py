@@ -210,7 +210,8 @@ class MainWindow(QMainWindow):
         self.stage_actions = {stage: self.action(f"Regenerate {name.lower()}…",
                                                  lambda stage=stage: self.generation_dialog(stage), "regenerate")
                               for stage, name in (("geometry", "Geometry"), ("materials", "Materials"),
-                                                  ("details", "Façade details"))}
+                                                  ("details", "Façade details"),
+                                                  ("photos", "Photographic façades"))}
         self.assemble_action = self.action("Assemble Blender scene", lambda: self.enqueue("assemble", {}), "assemble",
                                            "Ctrl+B", "Rebuild output/city.blend from the published assets")
         self.rebuild_terrain_action = self.action("Rebuild terrain", lambda: self.enqueue("rebuild_terrain", {}),
@@ -811,7 +812,8 @@ class MainWindow(QMainWindow):
             asset = self.buildings[next(iter(self.selected))].get("asset_settings")
             if asset:
                 defaults = {**defaults, **json.loads(asset)}
-        result = dialogs.generation_dialog(self, len(self.selected), stage, defaults)
+        photo_count = len(self.scene.photos or []) if self.scene else 0
+        result = dialogs.generation_dialog(self, len(self.selected), stage, defaults, photo_count)
         if result:
             chosen, options = result
             self.enqueue("generate", {"stage": chosen, "options": options}, sorted(self.selected))
@@ -1005,6 +1007,8 @@ class MainWindow(QMainWindow):
                          ("Elevation", asset["elevation_source"])]
                 if asset.get("facade_details"):
                     rows.append(("Façade", "Procedural estimate"))
+                if asset.get("photo_report"):
+                    rows.append(("Façade photos", asset["photo_report"]["summary"]))
             if row["job_error"]:
                 rows.append(("Last error", row["job_error"]))
         elif self.selected:

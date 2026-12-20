@@ -56,6 +56,7 @@ STAGES = {
     "geometry": "Geometry",
     "materials": "Materials",
     "details": "Façade details",
+    "photos": "Photographic façades",
 }
 
 
@@ -380,7 +381,7 @@ def settings_dialog(parent, settings):
             "generation": {**generation, "wall_color": wall.value(), "roof_color": roof.value()}}
 
 
-def generation_dialog(parent, count, stage, defaults):
+def generation_dialog(parent, count, stage, defaults, photo_count=0):
     """Return (stage, options), or None."""
     dialog, layout = form_dialog(parent, "Generate buildings",
                                  f"{count} building{'s' if count != 1 else ''} selected")
@@ -411,24 +412,38 @@ def generation_dialog(parent, count, stage, defaults):
     details.addItem("None", False)
     details.addItem("Inferred windows and doors (procedural estimate)", True)
     details.setCurrentIndex(1 if defaults["facade_details"] else 0)
+    photos = QComboBox()
+    photos.setObjectName("photos")
+    photos.addItem("Wall material only", False)
+    photos.addItem(f"Project street photographs ({photo_count})" if photo_count
+                   else "Project street photographs (none downloaded)", True)
+    photos.setCurrentIndex(1 if defaults.get("photo_facades") else 0)
     rows = {"height": [("Missing heights", height_mode), ("Estimated height", storeys)],
             "materials": [("Wall material", wall), ("Roof material", roof)],
+            "photos": [("Façade photos", photos)],
             "details": [("Façade details", details)]}
     for section in rows.values():
         for text, widget in section:
             form.addRow(text, widget)
     hint = note("Procedural details apply to footprint extrusions only and are marked as estimates.", "faint")
     form.addRow("", hint)
+    photo_hint = note("Street photographs within 70 m are ranked per façade by view angle, distance, occlusion "
+                      "and resolution, aligned to building edges and projected onto the walls. Uncovered wall "
+                      "areas keep the wall material.", "faint")
+    form.addRow("", photo_hint)
 
     def refresh():
         current = stages.currentData()
-        visible = {"height": current in {"all", "geometry"}, "materials": current in {"all", "geometry", "materials"},
+        visible = {"height": current in {"all", "geometry"},
+                   "materials": current in {"all", "geometry", "materials", "photos"},
+                   "photos": current in {"all", "geometry"},
                    "details": current in {"all", "geometry", "details"}}
         for section, entries in rows.items():
             for _, widget in entries:
                 form.setRowVisible(widget, visible[section])
         form.setRowVisible(storeys, visible["height"] and height_mode.currentData())
         form.setRowVisible(hint, visible["details"])
+        form.setRowVisible(photo_hint, visible["photos"] or current == "photos")
 
     stages.currentIndexChanged.connect(refresh)
     height_mode.currentIndexChanged.connect(refresh)
@@ -438,7 +453,8 @@ def generation_dialog(parent, count, stage, defaults):
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
     options = {"wall_color": wall.value(), "roof_color": roof.value(), "estimated_height": storeys.currentData(),
-               "allow_estimates": bool(height_mode.currentData()), "facade_details": bool(details.currentData())}
+               "allow_estimates": bool(height_mode.currentData()), "facade_details": bool(details.currentData()),
+               "photo_facades": stages.currentData() == "photos" or bool(photos.currentData())}
     return stages.currentData(), options
 
 

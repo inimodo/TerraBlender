@@ -1,6 +1,6 @@
 """Retained OpenGL geometry, depth-tested rendering and building picking.
 
-Buildings use flat per-face colors. Terrain uses indexed grids with smooth
+Buildings use flat per-face colors, or photographed façade textures. Terrain uses indexed grids with smooth
 normals, hillshade lighting and the orthophoto as a mipmapped texture, so a
 1 m elevation model keeps its relief in the preview.
 """
@@ -104,6 +104,33 @@ void main() {
 }
 """
 
+TEXTURED_VERTEX = "#version 330\n" + CAMERA + """
+in vec3 position, color;
+in vec2 uv;
+out vec3 rgb;
+out vec2 v_uv;
+void main() {
+    gl_Position = project(position);
+    rgb = color;
+    v_uv = uv;
+}
+"""
+
+TEXTURED_FRAGMENT = """#version 330
+in vec3 rgb;
+in vec2 v_uv;
+uniform sampler2D photo;
+uniform float selected;
+uniform float shade_scale;
+out vec4 pixel;
+void main() {
+    vec4 texel = texture(photo, v_uv);
+    // Photographed texels keep their colour; uncovered wall areas show the wall material.
+    vec3 base = texel.a > 0.5 ? texel.rgb * shade_scale : rgb;
+    pixel = vec4(mix(base, vec3(1.0, 0.85, 0.45), selected), 1.0);
+}
+"""
+
 PICK_VERTEX = "#version 330\n" + CAMERA + """
 in vec3 position;
 void main() { gl_Position = project(position); }
@@ -132,6 +159,7 @@ class MeshRenderer:
             self.max_samples = int(self.ctx.info.get("GL_MAX_SAMPLES", 0))
             self.flat = self.ctx.program(vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT)
             self.terrain = self.ctx.program(vertex_shader=TERRAIN_VERTEX, fragment_shader=TERRAIN_FRAGMENT)
+            self.textured = self.ctx.program(vertex_shader=TEXTURED_VERTEX, fragment_shader=TEXTURED_FRAGMENT)
             self.picker = self.ctx.program(vertex_shader=PICK_VERTEX, fragment_shader=PICK_FRAGMENT)
 
     def resources(self, mesh):
@@ -139,6 +167,14 @@ class MeshRenderer:
         if key in self.meshes:
             return self.meshes[key]
         released = []
+        if getattr(mesh, "kind", "flat") == "textured":
+            buffer = self.ctx.buffer(np.ascontiguousarray(mesh.buffer, dtype="f4"))
+            vao = self.ctx.vertex_array(self.textured, [(buffer, "3f 3f 2f", "position", "color", "uv")])
+            pick = self.ctx.vertex_array(self.picker, [(buffer, "3f 20x", "position")])
+            texture = self.texture(mesh.texture)
+            entry = {"vao": vao, "pick": pick, "texture": texture, "release": [vao, pick, buffer, texture]}
+            self.meshes[key] = mesh, entry
+            return mesh, entry
         if getattr(mesh, "kind", "flat") == "terrain":
             vertex_data = np.ascontiguousarray(np.hstack([mesh.vertices, mesh.normals, mesh.uv]), dtype="f4")
             buffer = self.ctx.buffer(vertex_data)
@@ -147,25 +183,7 @@ class MeshRenderer:
                                         index_buffer=indices, index_element_size=4)
             pick = self.ctx.vertex_array(self.picker, [(buffer, "3f 12x 8x", "position")],
                                          index_buffer=indices, index_element_size=4)
-            texture = None
-            if mesh.texture is not None:
-                image = mesh.texture
-                if max(image.shape[:2]) > self.max_texture:
-                    from PIL import Image
-
-                    scale = self.max_texture / max(image.shape[:2])
-                    size = (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale)))
-                    image = np.asarray(Image.fromarray(image).resize(size, Image.Resampling.LANCZOS))
-                # Image rows run north to south; texture coordinates start in the south.
-                texture = self.ctx.texture((image.shape[1], image.shape[0]), 4,
-                                           np.ascontiguousarray(image[::-1]).tobytes())
-                texture.build_mipmaps()
-                texture.filter = moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR
-                texture.repeat_x = texture.repeat_y = False
-                try:
-                    texture.anisotropy = 8.0
-                except Exception:
-                    pass
+            texture = self.texture(mesh.texture) if mesh.texture is not None else None
             released = [vao, pick, buffer, indices] + ([texture] if texture else [])
             entry = {"vao": vao, "pick": pick, "texture": texture, "release": released}
         else:
@@ -175,6 +193,24 @@ class MeshRenderer:
             entry = {"vao": vao, "pick": pick, "texture": None, "release": [vao, pick, buffer]}
         self.meshes[key] = mesh, entry
         return mesh, entry
+
+    def texture(self, image):
+        if max(image.shape[:2]) > self.max_texture:
+            from PIL import Image
+
+            scale = self.max_texture / max(image.shape[:2])
+            size = (max(1, int(image.shape[1] * scale)), max(1, int(image.shape[0] * scale)))
+            image = np.asarray(Image.fromarray(image).resize(size, Image.Resampling.LANCZOS))
+        # Image rows run top to bottom; texture coordinates start at the bottom.
+        texture = self.ctx.texture((image.shape[1], image.shape[0]), 4, np.ascontiguousarray(image[::-1]).tobytes())
+        texture.build_mipmaps()
+        texture.filter = moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR
+        texture.repeat_x = texture.repeat_y = False
+        try:
+            texture.anisotropy = 8.0
+        except Exception:
+            pass
+        return texture
 
     def prune(self, meshes):
         active = {id(mesh) for mesh in meshes}
@@ -225,7 +261,7 @@ class MeshRenderer:
             self.fbo.use()
             self.fbo.clear(0.0, 0.0, 0.0, 0.0)
             self.ctx.enable_only(moderngl.DEPTH_TEST)
-            for program in (self.flat, self.terrain):
+            for program in (self.flat, self.terrain, self.textured):
                 self.set_camera(program, camera, width, height)
             for mesh in meshes:
                 _, entry = self.resources(mesh)
@@ -238,6 +274,13 @@ class MeshRenderer:
                     entry["vao"].render()
                     continue
                 identity = mesh.building_id
+                if getattr(mesh, "kind", "flat") == "textured":
+                    entry["texture"].use(0)
+                    self.textured["photo"].value = 0
+                    self.textured["shade_scale"].value = 1.0
+                    self.textured["selected"].value = 0.28 if identity in selected else 0.0
+                    entry["vao"].render()
+                    continue
                 color = "#ffffff" if mesh.colors else status_colors[statuses.get(identity, "Pending")]
                 self.flat["tint"].value = tuple(channel / 255 for channel in bytes.fromhex(color[1:]))
                 self.flat["selected"].value = 0.6 if identity in selected else 0.0

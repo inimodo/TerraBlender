@@ -1,0 +1,238 @@
+"""Persistent job execution and serialized Blender scene publication."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import threading
+import traceback
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
+
+from filelock import FileLock, Timeout
+
+from . import generation
+from .generation import Blender, Cancelled
+from .geo import Region
+from .project import Project, now
+from .providers import download_osm, import_buildings
+from .terrain import import_raster, make_terrain
+
+
+def file_digest(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+class Worker:
+    def __init__(self, project: Project):
+        self.project = project
+        self.scene_lock = threading.Lock()
+
+    def check_cancel(self, job_id: str) -> None:
+        with self.project.connect() as connection:
+            cancelled = connection.execute("SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,)).fetchone()
+        if cancelled and cancelled[0]:
+            raise Cancelled("Cancelled by the user.")
+
+    def job_progress(self, job_id: str, message: str) -> None:
+        with self.project.connect() as connection:
+            connection.execute("UPDATE jobs SET progress = ? WHERE id = ?", (message, job_id))
+
+    def finish(self, job_id: str, state: str, message: str, error: str | None = None):
+        with self.project.connect() as connection:
+            connection.execute("""
+                UPDATE jobs SET state = ?, progress = ?, error = ?, finished = ? WHERE id = ?
+            """, (state, message, error, now(), job_id))
+            self.project.touch(connection)
+
+    def finalize_publication(self, job_id: str, payload: dict) -> None:
+        asset = payload.get("asset")
+        terrain = payload.get("terrain")
+        with self.project.connect() as connection:
+            if asset:
+                connection.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?)", (
+                    asset["version"], asset["building_id"], asset["source_id"], asset["path"],
+                    json.dumps(asset["settings"]), now(),
+                ))
+                connection.execute("UPDATE buildings SET active_version = ? WHERE id = ?",
+                                   (asset["version"], asset["building_id"]))
+            if terrain:
+                connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('terrain', ?)",
+                                   (json.dumps(terrain),))
+            connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('scene', ?)",
+                               (json.dumps({"version": job_id, "path": "output/city.blend", "published": now()}),))
+            connection.execute("""
+                UPDATE jobs SET state = 'succeeded', progress = ?, finished = ? WHERE id = ?
+            """, (payload["message"], now(), job_id))
+            connection.execute("DELETE FROM publication WHERE job_id = ?", (job_id,))
+            self.project.touch(connection)
+
+    def recover_publication(self) -> None:
+        with self.project.connect() as connection:
+            row = connection.execute("SELECT * FROM publication WHERE slot = 1").fetchone()
+        if row:
+            payload = json.loads(row["payload"])
+            pending = self.project.file(payload["pending"])
+            output = self.project.file("output/city.blend")
+            candidate = pending if pending.is_file() else output
+            if not candidate.is_file() or file_digest(candidate) != payload["sha256"]:
+                with self.project.connect() as connection:
+                    connection.execute("DELETE FROM publication WHERE slot = 1")
+                self.finish(row["job_id"], "failed", "Scene recovery failed", "The staged Blender scene is missing or damaged.")
+                return
+            if candidate == pending:
+                pending.replace(output)
+            self.finalize_publication(row["job_id"], payload)
+
+    def publish(self, job: dict, blender: Blender, *, asset=None, terrain=None, message: str):
+        job_id = job["id"]
+        with self.scene_lock:
+            self.check_cancel(job_id)
+            with self.project.connect() as connection:
+                if connection.execute("SELECT slot FROM publication").fetchone():
+                    raise RuntimeError("Resolve the interrupted scene publication before assembling again.")
+                assets = connection.execute("""
+                    SELECT a.building_id, a.path, a.source_id FROM assets a
+                    JOIN buildings b ON b.active_version = a.version ORDER BY a.building_id
+                """).fetchall()
+            versions = {row["building_id"]: dict(row) for row in assets}
+            if asset:
+                versions[asset["building_id"]] = asset
+            current_terrain = terrain or self.project.state("terrain")
+            files = [str(self.project.file(row["path"]) / "building.blend") for row in versions.values()]
+            source_ids = {row["source_id"] for row in versions.values()}
+            if current_terrain:
+                files.append(str(self.project.file(current_terrain["path"]) / "terrain.blend"))
+                source_ids.update(current_terrain["sources"].values())
+            with self.project.connect() as connection:
+                sources = {source_id: json.loads(connection.execute(
+                    "SELECT metadata FROM sources WHERE id = ?", (source_id,)).fetchone()[0])
+                    for source_id in sorted(source_ids)}
+            pending = self.project.file(f"output/.pending-{job_id}.blend")
+            self.job_progress(job_id, "Assembling Blender scene")
+            blender.run("assemble", assets=files, output=str(pending), publication=job_id, sources=sources)
+            record = {"asset": asset, "terrain": terrain, "pending": self.project.relative(pending),
+                      "sha256": file_digest(pending), "message": message}
+            with self.project.connect() as connection:
+                updated = connection.execute("""
+                    UPDATE jobs SET state = 'publishing', progress = 'Publishing scene'
+                    WHERE id = ? AND state = 'running' AND cancel_requested = 0
+                """, (job_id,))
+                if not updated.rowcount:
+                    pending.unlink(missing_ok=True)
+                    raise Cancelled("Cancelled before scene publication.")
+                connection.execute("INSERT INTO publication VALUES (1, ?, ?)", (job_id, json.dumps(record)))
+            try:
+                pending.replace(self.project.file("output/city.blend"))
+            except OSError:
+                # The previous canonical scene remains in place if replacement fails.
+                with self.project.connect() as connection:
+                    connection.execute("DELETE FROM publication WHERE job_id = ?", (job_id,))
+                raise
+            self.finalize_publication(job_id, record)
+
+    def run_job(self, job: dict):
+        job_id = job["id"]
+        payload = json.loads(job["payload"])
+        log_path = self.project.file(f"logs/{job_id}.log")
+
+        def check_cancel():
+            self.check_cancel(job_id)
+
+        try:
+            log_path.write_text(f"{now()}  {job['kind']}\n", encoding="utf-8")
+            check_cancel()
+            blender = Blender(self.project, job_id, check_cancel)
+            match job["kind"]:
+                case "import_buildings" | "fetch_osm":
+                    self.job_progress(job_id, "Reading building data")
+                    osm = job["kind"] == "fetch_osm"
+                    bounds = Region(*payload["bounds"]) if osm else None
+                    path = download_osm(self.project, bounds, payload.get("refresh", False)) if osm else Path(payload["path"])
+                    message = import_buildings(self.project, path, source_crs=payload.get("crs"),
+                                               licence=payload.get("licence", ""), osm=osm, region=bounds,
+                                               check_cancel=check_cancel)
+                    self.finish(job_id, "succeeded", message)
+                case "generate":
+                    self.job_progress(job_id, "Generating building asset")
+                    asset = generation.build(self.project, job, blender)
+                    check_cancel()
+                    self.publish(job, blender, asset=asset, message="Building and scene saved")
+                case "import_raster":
+                    self.job_progress(job_id, "Aligning raster to project CRS")
+                    source_id = import_raster(self.project, Path(payload["path"]), payload["kind"], payload.get("licence", ""))
+                    previous = self.project.state("terrain", {"sources": {}})
+                    sources = {**previous["sources"], payload["kind"]: source_id}
+                    directory = self.project.file(f"assets/terrain/{job_id}")
+                    directory.mkdir(exist_ok=True)
+                    geometry = make_terrain(self.project, directory, sources)
+                    check_cancel()
+                    blender.run("terrain", directory=str(directory), geometry=geometry)
+                    record = {"path": self.project.relative(directory), "sources": sources}
+                    self.publish(job, blender, terrain=record, message="Terrain and scene saved")
+                case "assemble":
+                    self.publish(job, blender, message="Scene saved")
+                case _:
+                    raise ValueError(f"Unsupported job {job['kind']}.")
+            with log_path.open("a", encoding="utf-8") as log:
+                log.write(f"{now()}  Completed\n")
+        except Cancelled as error:
+            self.finish(job_id, "cancelled", "Cancelled", str(error))
+        except Exception as error:
+            with log_path.open("a", encoding="utf-8") as log:
+                traceback.print_exc(file=log)
+            with self.project.connect() as connection:
+                publication = connection.execute("SELECT job_id FROM publication WHERE slot = 1").fetchone()
+            if publication and publication[0] == job_id:
+                # Preserve the journal if the canonical scene was replaced but SQLite did not finish.
+                raise
+            self.finish(job_id, "failed", "Failed", str(error))
+
+    def run_pending(self) -> bool:
+        try:
+            with FileLock(self.project.file("cache/worker.lock"), timeout=0):
+                self.recover_publication()
+                with self.project.connect() as connection:
+                    interrupted = connection.execute("""
+                        UPDATE jobs SET state = 'interrupted', finished = ?, progress = 'Worker stopped',
+                                        error = 'The previous worker stopped before this job completed.'
+                        WHERE state IN ('running', 'publishing')
+                    """, (now(),))
+                    if interrupted.rowcount:
+                        self.project.touch(connection)
+                self.dispatch()
+        except Timeout:
+            return False
+        return True
+
+    def dispatch(self):
+        capacity = max(1, min(8, int(self.project.settings()["cpu_workers"])))
+        with ThreadPoolExecutor(max_workers=capacity) as pool:
+            running = {}
+            while True:
+                for future in list(running):
+                    if future.done():
+                        future.result()
+                        del running[future]
+                with self.project.connect() as connection:
+                    job = connection.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY rowid LIMIT 1").fetchone()
+                    paused = connection.execute("SELECT value FROM state WHERE key = 'queue_paused'").fetchone()
+                    if paused and json.loads(paused[0]):
+                        job = None
+                    exclusive = job and job["kind"] != "generate"
+                    same_building = job and any(item["building_id"] == job["building_id"] for item in running.values())
+                    if job and len(running) < capacity and not same_building and (not running or not exclusive) \
+                            and all(item["kind"] == "generate" for item in running.values()):
+                        claimed = connection.execute("""
+                            UPDATE jobs SET state = 'running', started = ?, progress = 'Starting'
+                            WHERE id = ? AND state = 'queued'
+                        """, (now(), job["id"]))
+                        if claimed.rowcount:
+                            self.project.touch(connection)
+                            connection.commit()
+                            running[pool.submit(self.run_job, dict(job))] = dict(job)
+                        continue
+                if not running:
+                    break
+                wait(running, return_when=FIRST_COMPLETED)

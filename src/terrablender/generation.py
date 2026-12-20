@@ -1,0 +1,173 @@
+"""Prepare individual building meshes and supervise background Blender processes."""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+import re
+import shutil
+import subprocess
+from pathlib import Path
+
+from shapely.geometry import shape
+
+from .geometry import extrusion, facade_panels, measured_surfaces
+from .project import Project, write_json
+from .terrain import elevation_at, load_grid
+
+
+class Cancelled(RuntimeError):
+    pass
+
+
+def reference(project: Project) -> dict:
+    settings = project.settings()
+    return {key: settings[key] for key in ("name", "crs", "origin")}
+
+
+class Blender:
+    def __init__(self, project: Project, job_id: str, check_cancel):
+        self.project = project
+        self.job_id = job_id
+        self.check_cancel = check_cancel
+        self.log = project.file(f"logs/{job_id}.log")
+
+    def run(self, operation: str, **payload):
+        path = self.project.file(f"cache/{self.job_id}-{operation}.json")
+        write_json(path, {"operation": operation, "reference": reference(self.project), **payload})
+        executable = os.environ.get("TERRABLENDER_BLENDER", "blender")
+        if not shutil.which(executable):
+            raise RuntimeError("Blender 4.3 or later is required. Set TERRABLENDER_BLENDER if it is outside PATH.")
+        resources = self.project.file("cache/blender-user")
+        resources.mkdir(exist_ok=True)
+        settings = self.project.settings()
+        available_cpus = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 2
+        threads = max(1, min(4, available_cpus // settings["cpu_workers"]))
+        args = [executable, "--background", "--factory-startup", "--threads", str(threads),
+                "--python-exit-code", "1", "--python", str(Path(__file__).with_name("blender_worker.py")),
+                "--", str(path)]
+        variables = {**os.environ, "BLENDER_USER_RESOURCES": str(resources), "CUDA_VISIBLE_DEVICES": ""}
+        with self.log.open("a", encoding="utf-8") as log:
+            log.write(f"\nBlender {operation}\n")
+            log.flush()
+            with subprocess.Popen(args, cwd=self.project.path, env=variables, stdout=log,
+                                  stderr=subprocess.STDOUT) as process:
+                try:
+                    while True:
+                        self.check_cancel()
+                        try:
+                            code = process.wait(0.25)
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
+                except BaseException:
+                    process.terminate()
+                    try:
+                        process.wait(2)
+                    except subprocess.TimeoutExpired:
+                        process.kill()
+                    raise
+        if code:
+            with self.log.open("rb") as log:
+                log.seek(max(0, self.log.stat().st_size - 4000))
+                tail = log.read().decode(errors="replace").splitlines()
+            error = next((line for line in reversed(tail) if "Error:" in line or "Exception:" in line), "")
+            raise RuntimeError(f"Blender {operation} failed with exit code {code}. {error}".strip())
+
+
+def generation_options(project: Project, building: dict, stage: str, changes: dict) -> dict:
+    if stage not in {"all", "geometry", "materials", "details"}:
+        raise ValueError("Choose a supported generation stage.")
+    defaults = project.settings()["generation"]
+    existing = json.loads(building["asset_settings"]) if building.get("asset_settings") else {}
+    if stage in {"materials", "details"}:
+        if not existing:
+            raise ValueError("Generate the building geometry first.")
+        fields = {"wall_color", "roof_color"} if stage == "materials" else {"facade_details"}
+        options = {**existing, **{key: changes[key] for key in fields if key in changes}}
+    else:
+        options = {**defaults, **{key: value for key, value in existing.items() if key in defaults}, **changes}
+        footprint = shape(json.loads(building["footprint"]))
+        sample = footprint.representative_point()
+        elevation = elevation_at(sample.x, sample.y, load_grid(project))
+        mesh_source = "CityGML surfaces" if building["surfaces"] else "Footprint extrusion with a flat roof"
+        height = building["height"]
+        height_source = building["height_source"]
+        if building["surfaces"]:
+            elevations = [point[2] for surface in json.loads(building["surfaces"])
+                          for ring in surface["rings"] for point in ring]
+            elevation = min(elevations)
+            height = max(elevations) - elevation
+            height_source = "Imported CityGML surface coordinates"
+            elevation_source = "Imported CityGML surface coordinates"
+        else:
+            elevation_source = "Elevation raster" if elevation is not None else "Project datum plane (no DEM sample)"
+            if not height:
+                if not options["allow_estimates"]:
+                    raise ValueError("No source height is available. Enable estimated height for this selection to generate it.")
+                height = float(options["estimated_height"])
+                height_source = "User-authorized estimated height"
+        if not height or not math.isfinite(height) or not 0 < height <= 2000:
+            raise ValueError("Building height must be greater than zero and at most 2,000 metres.")
+        options.update(base_z=elevation if elevation is not None else 0.0, height=height,
+                       height_source=height_source, mesh_source=mesh_source, elevation_source=elevation_source)
+    for field in ("wall_color", "roof_color"):
+        if not re.fullmatch(r"#[\da-fA-F]{6}", options[field]):
+            raise ValueError("Wall and roof colors must use the #RRGGBB format.")
+    if options["mesh_source"] == "CityGML surfaces" and options["facade_details"]:
+        if stage == "details":
+            raise ValueError("Procedural façade details require a footprint extrusion.")
+        options["facade_details"] = False
+    return options
+
+
+def build(project: Project, job: dict, blender: Blender) -> dict:
+    with project.connect() as connection:
+        row = connection.execute("""
+            SELECT b.*, a.path AS asset_path, a.settings AS asset_settings,
+                   a.source_id AS asset_source, s.provider, s.metadata AS source_metadata
+            FROM buildings b JOIN sources s ON s.id = b.source_id
+            LEFT JOIN assets a ON a.version = b.active_version WHERE b.id = ?
+        """, (job["building_id"],)).fetchone()
+    if not row:
+        raise ValueError("This building is no longer in the project.")
+    building = dict(row)
+    payload = json.loads(job["payload"])
+    stage = payload.get("stage", "all")
+    options = generation_options(project, building, stage, payload.get("options", {}))
+    reuse = stage in {"materials", "details"}
+    if reuse and stage == "details" and building["source_id"] != building["asset_source"]:
+        raise ValueError("The footprint has changed. Regenerate geometry before changing details.")
+    if reuse and building["asset_source"] != building["source_id"]:
+        source_id = building["asset_source"]
+        with project.connect() as connection:
+            source = connection.execute("SELECT provider, metadata FROM sources WHERE id = ?", (source_id,)).fetchone()
+        provenance = {**json.loads(source["metadata"]), "provider": source["provider"]}
+    else:
+        source_id = building["source_id"]
+        provenance = {**json.loads(building["source_metadata"]), "provider": building["provider"]}
+    directory = project.file(f"assets/buildings/{building['id']}/{job['id']}")
+    directory.mkdir(parents=True, exist_ok=True)
+    footprint = shape(json.loads(building["footprint"]))
+    geometry = None
+    if not reuse:
+        geometry = (measured_surfaces(json.loads(building["surfaces"])) if building["surfaces"]
+                    else extrusion(footprint, options["base_z"], options["height"]))
+    details = None
+    if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials":
+        details = facade_panels(footprint, options["base_z"], options["height"]).data()
+    blender.run("asset", building={"id": building["id"], "name": building["name"], "provenance": provenance},
+                stage=stage, options=options, directory=str(directory), details=details,
+                previous_asset=str(project.file(building["asset_path"]) / "building.blend") if reuse else None,
+                geometry=geometry.data() if geometry else None)
+    for filename in ("building.blend", "building.glb", "preview.json"):
+        artifact = directory / filename
+        if not artifact.is_file() or not artifact.stat().st_size:
+            raise RuntimeError(f"Blender did not create {filename}.")
+    preview = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
+    with (directory / "building.glb").open("rb") as glb:
+        if not any(mesh["faces"] for mesh in preview) or glb.read(4) != b"glTF":
+            raise RuntimeError("Blender produced an incomplete asset or preview.")
+    return {"version": job["id"], "building_id": building["id"], "source_id": source_id,
+            "path": project.relative(directory), "settings": options}

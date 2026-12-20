@@ -69,9 +69,9 @@ Use provider adapters, caching, rate limits and coverage checks. Support finishe
 
 ## Implementation milestones
 
-- [ ] **M1 — Foundation:** Project creation/opening, storage schema, data import, logging, worker queue, configuration.
-- [ ] **M2 — Source view:** Map region selection, terrain loading, low-LoD buildings, top-down and fly camera, selection and status colors.
-- [ ] **M3 — Output view:** Individual building geometry generation, .blend assembly, GLB preview, output sync, per-building updates and regeneration.
+- [x] **M1 — Foundation:** Project creation/opening, storage schema, data import, logging, worker queue, configuration.
+- [x] **M2 — Source view:** Map region selection, terrain loading, low-LoD buildings, top-down and fly camera, selection and status colors.
+- [x] **M3 — Output view:** Individual building geometry generation, .blend assembly, GLB export, preview from Blender meshes and materials, output sync, per-building updates and regeneration.
 - [ ] **M4 — Data adapters:** Download/cache open building, terrain, orthophoto and street imagery; align coordinates and report coverage.
 - [ ] **M5 — Photographic façades:** Camera matching, visibility ranking, Texture2LoD3 integration and high-resolution texture projection; validate on a street of 10–20 buildings.
 - [ ] **M6 — Game detail:** Local AI segmentation, window/door/balcony geometry, PBR materials, roof textures, missing-detail completion, LODs and collision meshes.

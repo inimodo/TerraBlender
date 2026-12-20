@@ -29,3 +29,9 @@
 - Continued M4 with a cached Mapzen elevation provider, available through the Area dialog. The Cloud network policy returned HTTP 403 for the public bucket. Tile decoding, georeferencing and cache reuse were tested with a known Terrarium tile fixture.
 - Updated the dependencies, README, roadmap, desktop and Blender integration tests. All 13 tests passed, including multi-file bounds entry, coverage, overlaps, gaps, both viewport paths and reopening a Blender scene with two DEMs and a packed orthophoto. The application wheel built successfully. Windows x64 wheels resolved for the new OpenGL dependency. Performance on a physical Windows GPU remains unmeasured.
 - Next: verify a live terrain download with bucket access and continue M4 with orthophoto and street-imagery providers.
+
+## 2026-12-20 — CityGML import and mesh validation
+
+- Updated providers.py and geo.py to recognize single-component EPSG references wrapped in compound CRS syntax and reuse the coordinate transformer across buildings. Updated geometry.py to try alternate projections for narrow 3D surfaces and emit shared triangles once.
+- Verified the supplied 109082.gml through the project worker. All 145 buildings imported and previewed without warnings. Blender validated all 145 meshes and exported building 004236 to the project scene. Added synthetic regression cases in tests/test_workflow.py.
+- Future CityGML files with rings that intersect in every projection still require source geometry repair.

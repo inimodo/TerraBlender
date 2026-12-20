@@ -57,6 +57,7 @@ def extrusion(footprint, base_z: float, height: float) -> Mesh:
 
 def measured_surfaces(surfaces: list[dict]) -> Mesh:
     mesh = Mesh()
+    seen = set()
     for surface in surfaces:
         rings = surface["rings"]
         outer = rings[0]
@@ -69,15 +70,29 @@ def measured_surfaces(surfaces: list[dict]) -> Mesh:
         drop = max(range(3), key=lambda axis: abs(normal[axis]))
         if abs(normal[drop]) < 1e-8:
             continue
-        axes = [(drop + 1) % 3, (drop + 2) % 3]
-        projected = [[(point[axes[0]], point[axes[1]]) for point in ring] for ring in rings]
-        original = {key: point for ring, plane in zip(rings, projected) for key, point in zip(plane, ring)}
-        area = Polygon(projected[0], projected[1:])
-        if not area.is_valid or area.is_empty:
+        # Narrow, non-planar rings can cross in one projection only. Try the
+        # remaining planes without modifying or interpolating any 3D vertices.
+        for drop in sorted(range(3), key=lambda axis: abs(normal[axis]), reverse=True):
+            if abs(normal[drop]) < 1e-8:
+                continue
+            j, k = (drop + 1) % 3, (drop + 2) % 3
+            projected = [[(point[j], point[k]) for point in ring] for ring in rings]
+            original = {key: point for ring, plane in zip(rings, projected) for key, point in zip(plane, ring)}
+            if len(original) != len({tuple(point) for ring in rings for point in ring}):
+                continue
+            area = Polygon(projected[0], projected[1:])
+            if area.is_valid and not area.is_empty:
+                break
+        else:
             raise ValueError("An imported CityGML surface has invalid rings.")
         for triangle in constrained_delaunay_triangles(area).geoms:
             points = list(orient(triangle, sign=normal[drop]).exterior.coords)[:-1]
-            mesh.add([original[point] for point in points], surface["role"])
+            vertices = [original[point] for point in points]
+            # Adjacent CityGML parts can repeat a shared triangle with reversed winding.
+            key = frozenset(tuple(point) for point in vertices)
+            if key not in seen:
+                mesh.add(vertices, surface["role"])
+                seen.add(key)
     if not mesh.faces:
         raise ValueError("The CityGML building does not contain usable surfaces.")
     return mesh

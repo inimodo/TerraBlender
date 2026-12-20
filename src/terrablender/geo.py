@@ -96,8 +96,9 @@ def polygons(geometry) -> list[Polygon]:
     return list(geometry.geoms) if isinstance(geometry, MultiPolygon) else [geometry]
 
 
-def local_geometry(geometry, source_crs, settings):
-    transformer = Transformer.from_crs(source_crs, settings["crs"], always_xy=True)
+def local_geometry(geometry, source_crs, settings, *, transformer=None):
+    if transformer is None:
+        transformer = Transformer.from_crs(source_crs, settings["crs"], always_xy=True)
     origin_x, origin_y, _ = settings["origin"]
 
     def local(x, y, z=None):

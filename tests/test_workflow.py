@@ -200,3 +200,33 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
     assert project.jobs()[0]["state"] == "failed"
     assert file_digest(scene_path) == scene_hash
     assert project.buildings()[0]["active_version"] == material_job
+
+
+def test_citygml_single_component_crs(tmp_path):
+    project = Project.create(tmp_path / "town")
+    source = tmp_path / "tile.gml"
+    source.write_text("""
+        <CityModel>
+          <Envelope srsName="urn:ogc:def:crs,crs:EPSG::31256"/>
+          <Building id="building-1"><GroundSurface><Polygon><exterior><LinearRing>
+            <posList>4500 341000 4 4510 341000 4 4510 341010 4 4500 341010 4 4500 341000 4</posList>
+          </LinearRing></exterior></Polygon></GroundSurface></Building>
+        </CityModel>
+    """, encoding="utf-8")
+    import_buildings(project, source)
+    [building] = project.buildings()
+    assert json.loads(building["source_metadata"])["crs"] == "EPSG:31256"
+    assert project.settings()["crs"] == "EPSG:32633"
+
+
+def test_nonplanar_surface_preserves_vertices_when_projection_crosses():
+    ring = [[0, 0, 4], [-0.01, 0.02, 4], [-0.005, 0.01, 2], [-3, -1, 0], [0, 0, 4]]
+    mesh = measured_surfaces([{"role": "roof", "rings": [ring]}])
+    assert set(mesh.vertices) == set(map(tuple, ring))
+    assert mesh.roles == ["roof", "roof"]
+
+
+def test_repeated_citygml_triangle_is_emitted_once():
+    ring = [[0, 0, 4], [3, 0, 4], [3, 4, 4], [0, 0, 4]]
+    mesh = measured_surfaces([{"role": "roof", "rings": [points]} for points in (ring, ring[::-1])])
+    assert len(mesh.faces) == len(mesh.roles) == 1

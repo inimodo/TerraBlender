@@ -158,6 +158,10 @@ def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint
                                       if element.get("srsName")), None)
     if not source_crs:
         raise ValueError("This CityGML file has no CRS. Enter its EPSG code when importing.")
+    # Some CityGML exporters wrap a single EPSG code in compound-CRS syntax.
+    # Leave real compound references (multiple components) intact.
+    single = re.fullmatch(r"urn:ogc:def:crs,crs:EPSG::([0-9]+)", source_crs.strip(), re.I)
+    crs = CRS.from_epsg(int(single[1])) if single else CRS.from_user_input(source_crs)
     surface_names = {"RoofSurface": "roof", "WallSurface": "wall", "GroundSurface": "ground"}
     results = []
     skipped = 0
@@ -194,7 +198,7 @@ def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint
         label = next((node.text for node in building if local_name(node.tag) == "name" and node.text), None)
         external_id = gid or hashlib.sha256(normalize(footprint).wkb).hexdigest()[:20]
         results.append(Footprint(external_id, footprint, {"name": label, "geometry_source": "CityGML surfaces"}, surfaces))
-    return results, CRS.from_user_input(source_crs), skipped
+    return results, crs, skipped
 
 
 def osm_features(document: dict) -> tuple[list[Footprint], int]:
@@ -310,7 +314,7 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
     rows = []
     for feature in features:
         check_cancel()
-        local = local_geometry(feature.geometry, crs, settings)
+        local = local_geometry(feature.geometry, crs, settings, transformer=projection)
         if local.is_empty or local.area < 0.01:
             skipped += 1
             continue

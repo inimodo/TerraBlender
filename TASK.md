@@ -1,0 +1,85 @@
+# TerraBlender — Project plan
+
+## Goal
+
+Generate a detailed, game-ready 3D recreation of any selected town or geographic region using freely available geographic and photographic data. Prioritize street-level appearance and editable, engine-independent Blender output for later use in Unity or other engines. No raw LiDAR processing is required.
+
+## Core application
+
+- Python desktop UI (PySide6), with a functional layout and minimal decoration.
+- New/open project: let users choose a working directory; keep the project portable and self-contained.
+- Select a geographic area on an interactive map, or import user-provided data.
+- Left 3D viewport: default top-down view of elevation, orthophotos and low-LoD building shapes; red = pending, green = generated. Indicate selection, processing and failures distinctly.
+- Right 3D viewport: show generated assets and materials from the current Blender output.
+- Both views support selection and mouse-look fly mode (right-click, W/A/S/D, Q/E, Shift; Esc releases the mouse).
+- Select one building, a set of buildings, a street or a region. Generate or regenerate geometry, textures or details independently.
+- Show a persistent job queue, per-building status, source coverage, progress, errors and GPU assignment.
+
+## Project storage
+
+    project/
+      project.json                 # Settings, CRS, origin, region, providers
+      project.db                   # SQLite: building IDs, jobs, versions, provenance
+      data/
+        elevation/ orthophotos/ osm/ citygml/ street_imagery/
+      assets/
+        buildings/<stable-id>/     # Geometry, textures, metadata, versions
+        terrain/ roads/ vegetation/
+      cache/
+        camera_poses/ segmentation/ depth_maps/
+      output/
+        city.blend                 # Canonical assembled scene
+        textures/ tiles/
+      logs/
+
+All downloaded and user-imported inputs live inside the project. Preserve original sources and attribution. Keep valid assets when jobs fail; use versioned or atomic replacements and resumable jobs. Use a shared projected metric CRS and local origin to avoid large coordinate precision problems.
+
+## Data sources
+
+| Layer | Preferred | Fallback |
+|---|---|---|
+| Building geometry | Open municipal LoD2 / CityGML | OSM, Overture footprints, heights and roof tags |
+| Terrain | National/regional elevation rasters | Copernicus DEM or other available DEM |
+| Roofs | LoD2 geometry, aerial orthophotos | Surface-height rasters, estimated/procedural roofs |
+| Façades | Mapillary, KartaView | User photos, procedural materials, AI completion |
+| Roads and vegetation | OSM, open municipal datasets | Land-cover data and procedural placement |
+
+Use provider adapters, caching, rate limits and coverage checks. Support finished elevation rasters even when derived from LiDAR, without requiring point-cloud processing. Keep licence and provenance records; worldwide coverage and detail vary.
+
+## Per-building generation pipeline
+
+1. **Acquire:** Find the footprint, base geometry, height/roof data, aerial imagery and nearby street images; preserve IDs and metadata.
+2. **Align:** Transform sources into the project CRS, estimate/refine camera poses with COLMAP/OpenCV as needed, evaluate visibility, occlusion and image quality.
+3. **Geometry:** Convert LoD2 geometry or generate walls/roofs from footprints, elevations and tags (Blender, Trimesh, Shapely).
+4. **Texture2LoD3:** Integrate its façade matching, rectification, Semantic-SAM extraction and projection methods as a modular stage. Adapt its research code and input formats for supported open imagery providers. Validate reuse licences and replace incomplete dependencies as needed.
+5. **Detail:** Use multi-view texturing/OpenMVS, SAM 2/Grounding DINO and optional depth estimation to locate and reconstruct windows, doors, balconies and other visible features. Use procedural rules for repeatable architectural details.
+6. **Materials:** Bake UVs and photo textures; estimate PBR maps. Optionally upscale or fill missing areas with locally licensed AI models. Mark estimated detail explicitly.
+7. **Game assets:** Generate clean meshes, configurable texture resolution, render LODs, simple collision meshes, and stable material identifiers.
+8. **Publish:** Save the building asset and generation record, update its status, assemble the Blender scene and refresh the output preview. Regeneration affects only the selected stages and dependent assets.
+
+## Technical stack
+
+- UI: PySide6; MapLibre for area selection; ModernGL or a suitable Qt-compatible 3D renderer for dual viewports.
+- GIS: GDAL/Rasterio, GeoPandas, Shapely, PyProj; CityGML conversion as needed.
+- Reconstruction: Texture2LoD3, COLMAP, OpenCV, OpenMVS/MVS-Texturing.
+- Local AI: PyTorch/CUDA; evaluate SAM 2, Grounding DINO, Depth Anything V2, Real-ESRGAN and optional image inpainting. Verify model compatibility, memory needs and licences before enabling.
+- Jobs: multiprocessing workers, SQLite queue, configurable GPU scheduling, pause/cancel/retry and crash recovery.
+- Export: background Blender processes using bpy, canonical .blend with editable collections, materials and geographic metadata. Generate per-asset GLB previews from the same Blender assets; serialize final scene writes.
+- Hardware target: RTX 5080 (16 GB), second RTX 5060-series GPU (16 GB as specified), 64 GB RAM. Treat VRAM as per-device; schedule independent tasks on each GPU. Use CPU for GIS and other suitable stages.
+
+## Implementation milestones
+
+- [ ] **M1 — Foundation:** Project creation/opening, storage schema, data import, logging, worker queue, configuration.
+- [ ] **M2 — Source view:** Map region selection, terrain loading, low-LoD buildings, top-down and fly camera, selection and status colors.
+- [ ] **M3 — Output view:** Individual building geometry generation, .blend assembly, GLB preview, output sync, per-building updates and regeneration.
+- [ ] **M4 — Data adapters:** Download/cache open building, terrain, orthophoto and street imagery; align coordinates and report coverage.
+- [ ] **M5 — Photographic façades:** Camera matching, visibility ranking, Texture2LoD3 integration and high-resolution texture projection; validate on a street of 10–20 buildings.
+- [ ] **M6 — Game detail:** Local AI segmentation, window/door/balcony geometry, PBR materials, roof textures, missing-detail completion, LODs and collision meshes.
+- [ ] **M7 — City scale:** Roads, vegetation, street furniture, geographic tiles, multi-GPU scheduling, recovery and large-area performance.
+- [ ] **M8 — Release:** Test Blender output and Unity interchange, document install/setup, providers, limitations and project portability.
+
+## Acceptance criteria
+
+Select a building in the source view and generate it. Its status becomes green only after its valid asset is saved and displayed in the output view. Reopen the project and see the same state. Regenerate one stage of one building without rebuilding unrelated assets. Export a georeferenced, editable Blender scene that can be used to prepare a street-level game environment.
+
+Exact reconstruction depends on available imagery and geometry. Preserve source evidence and separate verified features from AI estimates.

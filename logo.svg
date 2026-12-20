@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="600" height="144" viewBox="0 0 600 144" role="img" aria-labelledby="name">
+  <title id="name">TerraBlender</title>
+  <rect x="2" y="2" width="596" height="140" rx="18" fill="#192c30"/>
+  <g stroke-linejoin="round" stroke-linecap="round">
+    <path d="M25 92 72 117 126 86 79 60Z" fill="#55796b"/>
+    <path d="M25 92 72 117 72 125 25 100Z" fill="#35564c"/>
+    <path d="M72 117 126 86 126 94 72 125Z" fill="#284941"/>
+    <path d="M37 78 63 47 84 73 96 58 116 84 72 110Z" fill="#87b79b"/>
+    <path d="M37 78 63 47 72 110Z" fill="#6b9b80"/>
+    <path d="M76 83 76 48 93 37 108 47 108 80 91 91Z" fill="#e1a15c"/>
+    <path d="M76 48 91 57 108 47 93 37Z" fill="#f3bf85"/>
+    <path d="M91 57 108 47 108 80 91 91Z" fill="#b97b3e"/>
+    <path d="M85 65 85 72 M99 62 99 69" stroke="#192c30" stroke-width="3"/>
+  </g>
+  <text x="146" y="88" font-family="Arial, Helvetica, sans-serif" font-size="54" font-weight="700" letter-spacing="-2" fill="#f1f5ef">Terra<tspan fill="#87b79b">Blender</tspan></text>
+</svg>

@@ -10,16 +10,21 @@ from dataclasses import dataclass, replace
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QBrush, QColor, QCursor, QPainter, QPen, QPolygonF
+from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 from shapely import STRtree
 from shapely.geometry import shape
 
 from .gl_view import MeshRenderer, triangle_buffer
 from .geometry import approximate_footprint
-from .terrain import elevation_at, load_grid
+from .heights import building_shift, shifted, terrain_mismatch
+from .terrain import elevation_at, grid_mesh, read_grid
 
 
+VIEW_COLORS = {
+    "sky_top": "#1b2430", "sky_bottom": "#10151c", "grid": "#222d3a", "grid_major": "#2d3b4c",
+    "text": "#c5d0db", "accent": "#e8a54b",
+}
 STATUS_COLORS = {
     "Pending": "#e06e69",
     "Queued": "#d79d49",
@@ -55,6 +60,7 @@ class DisplayMesh:
     colors: list
     shade: np.ndarray
     triangles: np.ndarray
+    kind = "flat"
 
     @classmethod
     def create(cls, identity: str | None, data: dict, colors: list):
@@ -63,19 +69,122 @@ class DisplayMesh:
         triangles = xyz[np.asarray([face[:3] for face in faces], dtype=np.intp)]
         normals = np.cross(triangles[:, 1] - triangles[:, 0], triangles[:, 2] - triangles[:, 0])
         lengths = np.linalg.norm(normals, axis=1)
-        inclination = normals @ np.array([-0.25, -0.5, 0.83]) / np.where(lengths > 0, lengths, 1)
-        shade = np.clip(0.80 + 0.20 * inclination, 0.56, 1.0)
+        inclination = normals @ np.array([-0.35, -0.45, 0.82]) / np.where(lengths > 0, lengths, 1)
+        shade = np.clip(0.74 + 0.30 * inclination, 0.5, 1.0)
         return cls(identity, xyz, faces, colors, shade, triangle_buffer(xyz, faces, colors, shade))
+
+
+def vertex_normals(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
+    corners = vertices[triangles]
+    normals = np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])
+    accumulated = np.zeros_like(vertices, dtype=np.float64)
+    for axis in range(3):
+        for corner in range(3):
+            accumulated[:, axis] += np.bincount(triangles[:, corner], normals[:, axis], minlength=len(vertices))
+    lengths = np.linalg.norm(accumulated, axis=1, keepdims=True)
+    accumulated /= np.where(lengths > 0, lengths, 1)
+    accumulated[lengths[:, 0] == 0] = (0, 0, 1)
+    return accumulated.astype(np.float32)
+
+
+@dataclass
+class TerrainMesh:
+    """An indexed terrain grid shared with Blender, drawn with smooth hillshading."""
+
+    vertices: np.ndarray
+    indices: np.ndarray
+    normals: np.ndarray
+    uv: np.ndarray
+    texture: np.ndarray | None
+    height_range: tuple
+    fallback: DisplayMesh
+    building_id = None
+    kind = "terrain"
+    colors = ()
+
+    @classmethod
+    def create(cls, vertices, faces, uv, texture_path=None, coarse=None, normals=None):
+        vertices = np.asarray(vertices, dtype=np.float32)
+        faces = np.asarray(faces, dtype=np.int64)
+        if faces.shape[1] == 4:
+            triangles = np.concatenate([faces[:, [0, 1, 2]], faces[:, [0, 2, 3]]])
+        else:
+            triangles = faces
+        texture = None
+        if texture_path and texture_path.is_file():
+            with Image.open(texture_path) as picture:
+                texture = np.asarray(picture.convert("RGBA"))
+        heights = vertices[:, 2]
+        low, high = (float(np.percentile(heights, 1)), float(np.percentile(heights, 99))) if len(heights) else (0, 1)
+        normals = vertex_normals(vertices, triangles) if normals is None else np.asarray(normals, np.float32)
+        uv = np.asarray(uv, dtype=np.float32)
+        if coarse is None:
+            fallback = cls.software_mesh(vertices, faces, uv, normals, texture, (low, high))
+        else:
+            c_vertices, c_faces, c_uv, c_normals = coarse
+            fallback = cls.software_mesh(c_vertices, c_faces, c_uv, c_normals, texture, (low, high))
+        return cls(vertices, triangles.astype(np.uint32), normals, uv, texture, (low, high), fallback)
+
+    @staticmethod
+    def software_mesh(vertices, faces, uv, normals, texture, height_range):
+        """Colored faces of a coarse grid for the Qt painter fallback."""
+        chosen = np.asarray(faces, dtype=np.int64)
+        centers = vertices[chosen].mean(axis=1)
+        light = np.clip(normals[chosen].mean(axis=1) @ np.array([-0.5, 0.5, 0.7071]), 0, 1)
+        if texture is not None:
+            height, width = texture.shape[:2]
+            middle = uv[chosen].mean(axis=1)
+            x = np.clip((middle[:, 0] * width).astype(int), 0, width - 1)
+            y = np.clip(((1 - middle[:, 1]) * height).astype(int), 0, height - 1)
+            rgb = texture[y, x, :3].astype(float)
+            shade = 0.62 + 0.48 * light
+        else:
+            t = np.clip((centers[:, 2] - height_range[0]) / max(height_range[1] - height_range[0], 0.01), 0, 1)
+            rgb = 255 * np.where(t[:, None] < 0.5,
+                                 np.array([0.34, 0.43, 0.33]) + (np.array([0.63, 0.62, 0.47]) - np.array([0.34, 0.43, 0.33])) * (t[:, None] * 2),
+                                 np.array([0.63, 0.62, 0.47]) + (np.array([0.86, 0.84, 0.78]) - np.array([0.63, 0.62, 0.47])) * (t[:, None] * 2 - 1))
+            shade = 0.30 + 0.85 * light
+        rgb = np.clip(rgb * shade[:, None], 0, 255).astype(int)
+        colors = [f"#{r:02x}{g:02x}{b:02x}" for r, g, b in rgb]
+        mesh = DisplayMesh(None, vertices.astype(np.float64), chosen.tolist(), colors, np.ones(len(chosen)), np.empty((0, 3, 6), "f4"))
+        return mesh
 
 
 @dataclass
 class SceneSnapshot:
     buildings: list[dict]
-    source: list[DisplayMesh]
-    output: list[DisplayMesh]
+    source: list
+    output: list
     warnings: list[str]
     bounds: tuple | None
     spatial_index: STRtree
+    terrain_info: dict | None = None
+    height_mismatch: dict | None = None
+
+
+def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
+    meshes = []
+    tiles = grid.get("tiles", [grid])
+    if all("mesh" in tile for tile in tiles):
+        for tile in tiles:
+            samples = tile["array"]
+            step = max(1, int(np.ceil(max(samples.shape) / 96)))
+            coarse = grid_mesh(samples[::step, ::step], tile["bounds"], (0.0, 0.0), normals=True)
+            with np.load(directory / tile["mesh"], allow_pickle=False) as arrays:
+                texture = directory / tile["texture"] if tile.get("texture") else None
+                normals = arrays["normals"] if "normals" in arrays.files else None
+                meshes.append(TerrainMesh.create(arrays["vertices"], arrays["faces"], arrays["uv"], texture,
+                                                 coarse, normals))
+        return meshes
+    # Version 1 terrain stored Blender's preview as JSON.
+    entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
+    for data, tile in zip(entries, tiles, strict=True):
+        west, south, east, north = tile["bounds"]
+        xyz = np.asarray(data["vertices"], dtype=np.float32)
+        uv = np.stack([(xyz[:, 0] - west) / (east - west), (xyz[:, 1] - south) / (north - south)], axis=1)
+        texture = directory / (tile.get("texture") or "orthophoto.png")
+        meshes.append(TerrainMesh.create(xyz, data["faces"], uv, texture))
+    return meshes
 
 
 class SceneLoader:
@@ -89,36 +198,33 @@ class SceneLoader:
         source, output, warnings = [], [], []
         keep = set()
         grid = None
+        terrain_info = None
         terrain = project.state("terrain")
         if terrain:
             directory = project.file(terrain["path"])
             grid_key = directory, "grid"
             keep.add(grid_key)
             if grid_key not in self.cache:
-                self.cache[grid_key] = load_grid(project)
+                self.cache[grid_key] = read_grid(directory)
             grid = self.cache[grid_key]
             key = directory, "terrain"
             keep.add(key)
             if key not in self.cache:
-                entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
-                self.cache[key] = []
-                for data, tile in zip(entries, grid.get("tiles", [grid]), strict=True):
-                    colors = data["colors"]
-                    texture = directory / (tile.get("texture") or "orthophoto.png")
-                    if texture.is_file():
-                        with Image.open(texture) as picture:
-                            rgba = np.asarray(picture.convert("RGBA"))
-                        west, south, east, north = tile["bounds"]
-                        xyz = np.asarray(data["vertices"])
-                        centers = xyz[np.asarray(data["faces"])].mean(axis=1)
-                        height, width = rgba.shape[:2]
-                        x = np.clip(((centers[:, 0] - west) / (east - west) * width).astype(int), 0, width - 1)
-                        y = np.clip(((north - centers[:, 1]) / (north - south) * height).astype(int), 0, height - 1)
-                        colors = [f"#{r:02x}{g:02x}{b:02x}" if a else color
-                                  for (r, g, b, a), color in zip(rgba[y, x], colors)]
-                    self.cache[key].append(DisplayMesh.create(None, data, colors))
+                self.cache[key] = load_terrain_meshes(directory, grid)
             source.extend(self.cache[key])
             output.extend(self.cache[key])
+            spacings = [tile["spacing"] for tile in grid["tiles"] if tile.get("spacing")]
+            terrain_info = {
+                "tiles": len(grid["tiles"]),
+                "vertices": sum(len(mesh.vertices) for mesh in self.cache[key]),
+                "spacing": min(min(spacing) for spacing in spacings) if spacings else None,
+            }
+        mismatch_key = terrain["path"] if terrain else None, tuple(
+            (row["id"], row["source_id"]) for row in buildings if row["surfaces"])
+        keep.add(("mismatch", mismatch_key))
+        if ("mismatch", mismatch_key) not in self.cache:
+            self.cache[("mismatch", mismatch_key)] = terrain_mismatch(buildings, grid) if grid else None
+        mismatch = self.cache[("mismatch", mismatch_key)]
         for building in buildings:
             identity = building["id"]
             building["display_status"] = building_status(building)
@@ -126,8 +232,12 @@ class SceneLoader:
             keep.add(key)
             try:
                 if key not in self.cache:
-                    sample = shape(json.loads(building["footprint"])).representative_point()
+                    footprint = shape(json.loads(building["footprint"]))
+                    sample = footprint.representative_point()
                     base_z = elevation_at(sample.x, sample.y, grid)
+                    shift, _ = building_shift(building, grid)
+                    if shift:
+                        building = {**building, "surfaces": json.dumps(shifted(json.loads(building["surfaces"]), shift))}
                     data = approximate_footprint(building, base_z if base_z is not None else 0.0).data()
                     if data["faces"]:
                         self.cache[key] = DisplayMesh.create(identity, data, [])
@@ -143,7 +253,8 @@ class SceneLoader:
                             raise ValueError("The Blender preview is empty.")
                         self.cache[key] = [DisplayMesh.create(identity, mesh, mesh["colors"]) for mesh in entries]
                     output.extend(self.cache[key])
-            except (ValueError, KeyError, OSError) as error:
+            except Exception as error:  # One damaged building must not hide the others.
+                logging.warning("Preview of building %s failed: %s", identity, error)
                 building["display_status"] = "Preview unavailable"
                 warnings.append(f"{building['name']} preview unavailable. {error}")
         self.cache = {key: value for key, value in self.cache.items() if key in keep}
@@ -151,9 +262,9 @@ class SceneLoader:
         if source:
             minima = np.min([mesh.vertices.min(axis=0) for mesh in source], axis=0)
             maxima = np.max([mesh.vertices.max(axis=0) for mesh in source], axis=0)
-            bounds = tuple(minima), tuple(maxima)
+            bounds = tuple(map(float, minima)), tuple(map(float, maxima))
         footprints = STRtree([shape(json.loads(row["footprint"])) for row in buildings])
-        return SceneSnapshot(buildings, source, output, warnings, bounds, footprints)
+        return SceneSnapshot(buildings, source, output, warnings, bounds, footprints, terrain_info, mismatch)
 
 
 @dataclass
@@ -199,6 +310,7 @@ class Viewport(QWidget):
         self.pan_at = None
         self.renderer = None
         self.software_only = False
+        self.layers = {"terrain": True, "buildings": True}
         self.setMinimumSize(260, 200)
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.setMouseTracking(True)
@@ -210,6 +322,20 @@ class Viewport(QWidget):
     def set_scene(self, meshes, statuses, bounds):
         self.meshes, self.statuses, self.bounds = meshes, statuses, bounds
         self.update()
+
+    def set_layer(self, layer, visible):
+        self.layers[layer] = visible
+        self.update()
+
+    def visible_meshes(self):
+        terrain, buildings = self.layers["terrain"], self.layers["buildings"]
+        return [mesh for mesh in self.meshes if (terrain if mesh.kind == "terrain" else buildings)]
+
+    @property
+    def renderer_name(self):
+        if self.software_only:
+            return "Qt software renderer"
+        return f"OpenGL · {self.renderer.device}" if self.renderer else "OpenGL"
 
     def set_selection(self, selected):
         self.selected = set(selected)
@@ -238,49 +364,86 @@ class Viewport(QWidget):
         y = round(self.camera.y / spacing) * spacing
         z = self.bounds[0][2] - 0.04 if self.bounds else 0
         radius = spacing * 18
-        painter.setPen(QPen(QColor("#2a3848"), 1))
         lines = []
         for offset in range(-18, 19):
             lines.extend([(x + offset * spacing, y - radius, z), (x + offset * spacing, y + radius, z),
                           (x - radius, y + offset * spacing, z), (x + radius, y + offset * spacing, z)])
         xs, ys, depths = self.projection(np.array(lines))
+        minor, major = QPen(QColor(VIEW_COLORS["grid"]), 1), QPen(QColor(VIEW_COLORS["grid_major"]), 1)
         for i in range(0, len(lines), 2):
             if depths[i] > 0.1 and depths[i + 1] > 0.1:
+                painter.setPen(major if (i // 4 - 18) % 5 == 0 else minor)
                 painter.drawLine(QPointF(xs[i], ys[i]), QPointF(xs[i + 1], ys[i + 1]))
         return spacing
 
     def paintEvent(self, event):
         painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor("#151e29"))
+        gradient = QLinearGradient(0, 0, 0, self.height())
+        gradient.setColorAt(0, QColor(VIEW_COLORS["sky_top"]))
+        gradient.setColorAt(1, QColor(VIEW_COLORS["sky_bottom"]))
+        painter.fillRect(self.rect(), gradient)
         spacing = self.draw_grid(painter)
-        if self.meshes and not self.software_only:
+        meshes = self.visible_meshes()
+        if meshes and not self.software_only:
             try:
                 if self.renderer is None:
                     self.renderer = MeshRenderer()
-                    self.setToolTip(f"OpenGL renderer · {self.renderer.device}")
-                image = self.renderer.render(self.meshes, self.camera, self.width(), self.height(),
+                ratio = self.devicePixelRatioF()
+                width, height = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
+                image = self.renderer.render(meshes, self.camera, width, height,
                                              self.statuses, self.selected, STATUS_COLORS)
+                image.setDevicePixelRatio(ratio)
                 painter.drawImage(0, 0, image)
             except Exception:
                 logging.exception("OpenGL preview unavailable; switching to software rendering")
                 self.renderer = None
                 self.software_only = True
-                self.setToolTip("Qt software renderer · OpenGL context unavailable")
-        if self.software_only or not self.meshes:
-            self.paint_software(painter)
+        if self.software_only or not meshes:
+            self.paint_software(painter, meshes)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if not self.meshes:
-            painter.setPen(QColor("#a8b7c8"))
-            message = "Import footprints or choose an area" if self.source else "Generate a building to preview its Blender asset"
+            painter.setPen(QColor(VIEW_COLORS["text"]))
+            message = ("Import buildings or elevation data, or choose an area" if self.source
+                       else "Generate a building to preview its Blender asset")
             painter.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
-        painter.setPen(QColor("#a8b7c8"))
-        controls = "W A S D · Q / E · Shift · Esc to release" if self.flying else "Right-click to fly · Scroll to zoom"
-        painter.drawText(QRectF(11, self.height() - 27, self.width() - 22, 18), Qt.AlignmentFlag.AlignLeft, controls)
-        painter.drawText(QRectF(11, 9, self.width() - 22, 18), Qt.AlignmentFlag.AlignRight, f"N  ·  {spacing:g} m grid")
+        self.paint_overlay(painter, spacing)
 
-    def paint_software(self, painter):
+    def paint_overlay(self, painter, spacing):
+        font = painter.font()
+        font.setPointSizeF(max(7.5, font.pointSizeF() - 1))
+        painter.setFont(font)
+        controls = "W A S D move · Q / E height · Shift faster · Esc release" if self.flying \
+            else "Left-click select · Middle-drag pan · Scroll zoom · Right-click fly"
+        metrics = painter.fontMetrics()
+        for text, rect, align in ((controls, QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignLeft),
+                                  (f"{spacing:g} m grid", QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignRight)):
+            width = metrics.horizontalAdvance(text) + 14
+            x = rect.left() - 7 if align == Qt.AlignmentFlag.AlignLeft else rect.right() - width + 7
+            if align == Qt.AlignmentFlag.AlignRight and x < 20 + metrics.horizontalAdvance(controls):
+                continue
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(12, 17, 24, 170))
+            painter.drawRoundedRect(QRectF(x, rect.top() - 2, width, rect.height() + 4), 4, 4)
+            painter.setPen(QColor(VIEW_COLORS["text"]))
+            painter.drawText(rect, align | Qt.AlignmentFlag.AlignVCenter, text)
+        # North arrow follows the camera heading.
+        center = QPointF(self.width() - 26, 26)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 17, 24, 170))
+        painter.drawEllipse(center, 16, 16)
+        angle = -self.camera.yaw
+        tip = QPointF(center.x() + 10 * math.sin(angle), center.y() - 10 * math.cos(angle))
+        left = QPointF(center.x() + 5 * math.sin(angle - 2.4), center.y() - 5 * math.cos(angle - 2.4))
+        right = QPointF(center.x() + 5 * math.sin(angle + 2.4), center.y() - 5 * math.cos(angle + 2.4))
+        painter.setBrush(QColor(VIEW_COLORS["accent"]))
+        painter.drawPolygon(QPolygonF([tip, left, center, right]))
+        painter.setPen(QColor(VIEW_COLORS["text"]))
+        painter.drawText(QRectF(center.x() - 30, center.y() + 15, 60, 14), Qt.AlignmentFlag.AlignHCenter, "N")
+
+    def paint_software(self, painter, meshes=None):
         drawings = []
-        for mesh in self.meshes:
+        for mesh in self.meshes if meshes is None else meshes:
+            mesh = getattr(mesh, "fallback", mesh)
             xs, ys, depths = self.projection(mesh.vertices)
             if np.all(depths <= 0.1) or np.all(xs < 0) or np.all(xs > self.width()) \
                     or np.all(ys < 0) or np.all(ys > self.height()):
@@ -343,8 +506,9 @@ class Viewport(QWidget):
         elif button == Qt.MouseButton.LeftButton and not self.flying:
             identity = next((identity for identity, area in reversed(self.hits)
                              if area.containsPoint(event.position(), Qt.FillRule.OddEvenFill)), None)
-            if self.renderer and self.meshes:
-                identity = self.renderer.pick(int(event.position().x()), int(event.position().y()))
+            if self.renderer and self.visible_meshes() and not self.software_only:
+                ratio = self.devicePixelRatioF()
+                identity = self.renderer.pick(int(event.position().x() * ratio), int(event.position().y() * ratio))
             self.picked.emit(identity, bool(event.modifiers() & Qt.KeyboardModifier.ControlModifier))
 
     def mouseMoveEvent(self, event):

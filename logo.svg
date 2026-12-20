@@ -1,16 +1,30 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="600" height="144" viewBox="0 0 600 144" role="img" aria-labelledby="name">
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="176" viewBox="0 0 720 176" role="img" aria-labelledby="name">
   <title id="name">TerraBlender</title>
-  <rect x="2" y="2" width="596" height="140" rx="18" fill="#192c30"/>
-  <g stroke-linejoin="round" stroke-linecap="round">
-    <path d="M25 92 72 117 126 86 79 60Z" fill="#55796b"/>
-    <path d="M25 92 72 117 72 125 25 100Z" fill="#35564c"/>
-    <path d="M72 117 126 86 126 94 72 125Z" fill="#284941"/>
-    <path d="M37 78 63 47 84 73 96 58 116 84 72 110Z" fill="#87b79b"/>
-    <path d="M37 78 63 47 72 110Z" fill="#6b9b80"/>
-    <path d="M76 83 76 48 93 37 108 47 108 80 91 91Z" fill="#e1a15c"/>
-    <path d="M76 48 91 57 108 47 93 37Z" fill="#f3bf85"/>
-    <path d="M91 57 108 47 108 80 91 91Z" fill="#b97b3e"/>
-    <path d="M85 65 85 72 M99 62 99 69" stroke="#192c30" stroke-width="3"/>
+  <defs>
+    <linearGradient id="tile" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#24414a"/><stop offset="1" stop-color="#0f1b22"/>
+    </linearGradient>
+    <linearGradient id="ground" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5daa83"/><stop offset="1" stop-color="#3f8a69"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(8 8) scale(0.625)">
+    <rect x="8" y="8" width="240" height="240" rx="56" fill="url(#tile)"/>
+  <g transform="translate(128 124) scale(1.1) translate(-128 -145.5)">
+    <path d="M36 152 128 106 220 152 128 198Z" fill="url(#ground)"/>
+    <path d="M36 152 128 198 128 222 36 176Z" fill="#2c6650"/>
+    <path d="M128 198 220 152 220 176 128 222Z" fill="#1f4d3c"/>
+    <ellipse cx="88" cy="157" rx="40" ry="20" fill="#2f735a"/>
+    <ellipse cx="88" cy="151" rx="40" ry="20" fill="#7cc39d"/>
+    <ellipse cx="86" cy="146" rx="27" ry="13.5" fill="#3f8a69"/>
+    <ellipse cx="86" cy="140" rx="27" ry="13.5" fill="#a5dcbc"/>
+    <ellipse cx="84" cy="135" rx="14" ry="7" fill="#5daa83"/>
+    <ellipse cx="84" cy="129" rx="14" ry="7" fill="#d4f1df"/>
+    <path d="M126 150 152 163 152 95 126 82Z" fill="#eaa94f"/>
+    <path d="M152 163 178 150 178 82 152 95Z" fill="#b8742c"/>
+    <path d="M126 82 152 95 178 82 152 69Z" fill="#f8d29a"/>
   </g>
-  <text x="146" y="88" font-family="Arial, Helvetica, sans-serif" font-size="54" font-weight="700" letter-spacing="-2" fill="#f1f5ef">Terra<tspan fill="#87b79b">Blender</tspan></text>
+  </g>
+  <text x="186" y="104" font-family="Segoe UI Variable Display, Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="66" font-weight="600" letter-spacing="-1.5" fill="#1d2a30">Terra<tspan fill="#3f8a69">Blender</tspan></text>
+  <text x="189" y="136" font-family="Segoe UI, Inter, Helvetica, Arial, sans-serif" font-size="19" letter-spacing="2.4" fill="#6a7a80">GEOGRAPHIC DATA TO BLENDER SCENES</text>
 </svg>

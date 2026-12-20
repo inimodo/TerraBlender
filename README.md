@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="logo.svg" alt="TerraBlender" width="360">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.svg">
+    <img src="logo.svg" alt="TerraBlender" width="420">
+  </picture>
 </p>
 
 # TerraBlender
@@ -11,6 +14,8 @@ TerraBlender is a Python desktop application for turning geographic building and
 ### Windows
 
 Double-click `start.bat` in the complete TerraBlender folder. It uses Windows Package Manager (`winget`) to install Python 3.14 and Blender when compatible installations are missing. It installs the Python dependencies into `.venv` and opens TerraBlender. The first run needs internet access and Windows may ask for permission to install Blender. Later launches reuse the environment when the dependencies are current.
+
+On Windows 11 the first launch adds **TerraBlender** to the Start menu with its own icon. The application runs without a console window, uses a dark title bar and groups under its own taskbar icon. It renders the 3D views at the display's scale factor. Background jobs and Blender also run without console windows. Unexpected errors open a dialog and are written to `%LOCALAPPDATA%\TerraBlender\terrablender.log`. Set `TERRABLENDER_CONSOLE=1` before running `start.bat` to keep the console attached for troubleshooting. TerraBlender finds Blender in `TERRABLENDER_BLENDER`, on `PATH`, or under `Program Files\Blender Foundation`.
 
 If `winget` is unavailable, install 64-bit Python 3.11 or later and Blender 4.3 or later first. You can set `TERRABLENDER_BLENDER` to `blender.exe` at a custom location. [Python for Windows](https://www.python.org/downloads/windows/) · [Blender](https://www.blender.org/download/)
 
@@ -31,18 +36,42 @@ To reopen a specific project, run `terrablender /path/to/project`.
 
 ## Build a scene
 
-1. Select **New** and choose an empty directory. Use **Open** to restore a project.
-2. Select **Import data** and load a GeoJSON polygon dataset or a CityGML file with explicit ground, wall and roof surfaces. GeoJSON defaults to longitude and latitude in WGS 84. Enter the source CRS for other coordinates. CityGML import expects X/Y/Z coordinate order.
-3. Optionally select **Area** to choose geographic bounds or download OpenStreetMap buildings through Overpass. The map uses bundled Natural Earth land outlines and works offline. Overpass requires internet access to `overpass-api.de` and accepts areas up to 25 km². The project reuses a saved response for the same bounds.
-4. Under **Import data**, select one or more elevation or orthophoto GeoTIFFs. Confirm the north, south, east and west bounds for each file in WGS 84 decimal degrees. Keep the prefilled values to preserve the embedded projection. Edited bounds place the image as a north-up geographic rectangle. TerraBlender retains the original, saves the bounds beside the project TIFF and geotags a separate copy for manual placement. New rasters expand the terrain and map coverage. The newest valid samples take priority in overlaps. Buildings keep their existing base elevations until you regenerate them.
-5. Select buildings in the source view or in the building list. Ctrl-click adds or removes individual buildings. Filter the list by street when source addresses include a street. Choose **Generate selected** and enable a height estimate only if needed. The job queue shows progress, failures and the assigned device.
-6. Open `output/city.blend` in Blender or use **Export** to copy the scene or the selected building's GLB. The scene keeps separate editable building collections and stores the CRS, origin and source attribution. **Regenerate stage** offers geometry, materials and inferred façade details for individual buildings.
+1. Select **New project** and choose an empty folder, or open a project from the start page's recent list or **File → Open recent**.
+2. Select **Import → Buildings or CityGML** and load a GeoJSON polygon dataset or a CityGML file with explicit ground, wall and roof surfaces. Choose the licence and source CRS from the dropdowns, or type any other value. GeoJSON defaults to longitude and latitude in WGS 84. CityGML import expects X/Y/Z coordinate order and keeps the file's heights unchanged. For a compound CRS, only the horizontal part is transformed.
+3. For CityGML, choose a **Height reference**:
+   - **Use heights from the file** keeps the measured heights.
+   - **Place each building on the terrain** shifts each building so its ground surface meets the lowest terrain sample under its outline.
+   - **Vienna · Wiener Null → Adriatic** adds 156.68 m. Vienna's city survey heights use Wiener Null, while national elevation models use the Adriatic datum.
+   - **Custom offset** adds a value you enter.
 
-Use the middle mouse button to pan and the wheel to zoom in either 3D view. Right-click enters mouse-look. Move with W/A/S/D, change elevation with Q/E, hold Shift to move faster and press Esc to release the mouse. **Top view** frames the project again.
+   TerraBlender records the choice with the source and the applied shift with every generated building. When measured buildings sit far above or below the terrain, a banner explains the mismatch. **Align heights…** in the banner, or **Data → Align building heights**, re-imports the retained file with another reference. Building IDs stay the same.
+4. Optionally select **Choose area** to set geographic bounds or download OpenStreetMap buildings through Overpass. The map uses bundled Natural Earth land outlines and works offline. Overpass requires internet access to `overpass-api.de` and accepts areas up to 25 km². The project reuses a saved response for the same bounds.
+5. Select **Import → Elevation GeoTIFF** or **Orthophoto GeoTIFF**. You can select several files. Confirm the north, south, east and west bounds for each file in WGS 84 decimal degrees. Keep the prefilled values to preserve the embedded projection. Edited bounds place the image as a north-up geographic rectangle. TerraBlender retains the original, saves the bounds beside the project TIFF and geotags a separate copy for manual placement. New rasters expand the terrain and map coverage. The newest valid samples take priority in overlaps. Buildings keep their existing base elevations until you regenerate them.
+6. Select buildings in the source view or in the **Buildings** panel. Ctrl-click adds or removes individual buildings. Search by name, street or ID and filter by status. Choose **Generate**, then pick the stage, height handling, wall and roof materials and façade details from dropdowns. The **Jobs** panel shows progress, failures and the assigned device.
+7. Open `output/city.blend` in Blender or use **Export** to save the scene or the selected building's GLB. The scene keeps separate editable building collections and stores the CRS, origin and source attribution. **Generate → Regenerate** rebuilds geometry, materials or inferred façade details for individual buildings.
 
-**Area → Download elevation** retrieves Mapzen Terrain Tiles at zoom 12 and caches the source tiles and cropped elevation GeoTIFF inside the project. Each request can cover up to 16 tiles. Live downloads require access to `elevation-tiles-prod.s3.amazonaws.com`. Blue outlines on the area map show the bounds of published raster sources. [Dataset and attribution](https://registry.opendata.aws/terrain-tiles/)
+### Terrain detail
 
-The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer. To measure repaint time on your machine, run `python benchmarks/viewport.py` in the project environment. Add `--software` to compare the fallback.
+Elevation is sampled at the source resolution up to the limit chosen in **Project settings → Terrain detail**:
+
+| Detail | Elevation samples per tile side | Orthophoto pixels per tile side |
+|---|---|---|
+| Preview | 512 | 2,048 |
+| Standard | 1,024 | 4,096 |
+| High (default) | 2,048 | 8,192 |
+| Full source resolution | 4,096 | 16,384 |
+
+A 1 m elevation model covering up to 2 km per side keeps its 1 m spacing at the default level. Changing the detail rebuilds the terrain from the retained rasters (**Data → Rebuild terrain**). The status bar shows the finest sample spacing and vertex count. Blender receives the same grid as the preview, with smooth shading and the orthophoto as its texture. Missing samples remain gaps.
+
+### Navigate the 3D views
+
+Use the middle mouse button to pan and the wheel to zoom in either 3D view. Right-click enters mouse-look. Move with W/A/S/D, change elevation with Q/E, hold Shift to move faster and press Esc to release the mouse. **Frame** (Home) frames the project from above. Each view's **Layers** menu hides terrain or buildings, which helps when you inspect buildings inside the ground. **View → Link cameras** moves both views together.
+
+Terrain uses smooth normals, hillshading from the north-west and the orthophoto as a mipmapped texture. Without an orthophoto, terrain uses hypsometric colouring. Views use 4× multisampling when the graphics driver supports it.
+
+**Choose area → Download elevation** retrieves Mapzen Terrain Tiles at zoom 12 and caches the source tiles and cropped elevation GeoTIFF inside the project. Each request can cover up to 16 tiles. Live downloads require access to `elevation-tiles-prod.s3.amazonaws.com`. Blue outlines on the area map show the bounds of published raster sources. [Dataset and attribution](https://registry.opendata.aws/terrain-tiles/)
+
+The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer with a reduced terrain grid. To measure repaint time on your machine, run `python benchmarks/viewport.py --size 2048` in the project environment. Add `--software` to compare the fallback. Use a lower terrain detail on integrated graphics.
 
 ## Scope and data quality
 
@@ -56,6 +85,8 @@ GIS imports, building generation and Blender jobs run on the CPU. Street-image a
 QT_QPA_PLATFORM=offscreen python -m pytest -q
 ```
 
-The suite covers project persistence, stable building IDs, area selection, job control, desktop selection and Blender scene assembly with independent regeneration. The Blender integration test requires Blender on `PATH`.
+The suite covers project persistence, stable building IDs, area selection, job control, desktop selection, dropdown dialogs, terrain resolution, CityGML height references and Blender scene assembly with independent regeneration. The Blender integration tests require Blender on `PATH`.
+
+The application icon is drawn in `src/terrablender/resources/terrablender.svg`. After editing it, run `python scripts/build_icons.py` to regenerate the Windows `.ico` and the PNG.
 
 See the project plan, development instructions and progress log. [TASK.md](TASK.md) · [AGENTS.md](AGENTS.md) · [PROGRESS.md](PROGRESS.md)

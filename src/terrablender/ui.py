@@ -3,98 +3,92 @@
 from __future__ import annotations
 
 import json
-import os
+import re
 import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QObject, QRunnable, QSignalBlocker, Qt, QThreadPool, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QKeySequence
+from PySide6.QtCore import (
+    QObject, QRunnable, QSettings, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl, Signal,
+)
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence
 from PySide6.QtWidgets import (
-    QAbstractItemView, QCheckBox, QDialog, QDialogButtonBox, QDoubleSpinBox, QFileDialog,
-    QFormLayout, QFrame, QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget,
-    QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QPushButton,
-    QSpinBox, QSplitter, QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget,
+    QAbstractItemView, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
+    QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
+    QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolBar,
+    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 from pyproj import Transformer
 from shapely.geometry import box
 from shapely.ops import unary_union
 
+from . import __version__, dialogs, theme
 from .geo import Region, WGS84, local_geometry
+from .heights import vertical_setting
 from .project import JOB_LABELS, Project
 from .region_picker import RegionPicker
-from .terrain import geographic_bounds
+from .system import background_flags, find_blender
+from .terrain import TERRAIN_DETAIL, geographic_bounds
+from .theme import COLORS, dot, icon
 from .viewport import STATUS_COLORS, SceneLoader, Viewport
 
 
-STYLE = """
-QMainWindow, QDialog, QWidget#workspace { background: #101822; color: #e4ecf1; }
-QWidget { color: #e4ecf1; font-size: 13px; }
-QFrame#topBar { background: #172330; border: 1px solid #2a3949; border-radius: 7px; }
-QFrame#panel { background: #182330; border: 1px solid #2b3a4b; border-radius: 6px; }
-QLabel#wordmark { font-size: 17px; font-weight: 700; color: #9de6c9; }
-QLabel#heading { font-size: 13px; font-weight: 700; }
-QLabel[muted=true] { color: #a7b7c8; }
-QLabel#projectName { color: #c4d2df; font-size: 13px; font-weight: 600; }
-QPushButton, QLineEdit, QDoubleSpinBox, QSpinBox {
-    border: 1px solid #344858; background: #223141; border-radius: 4px; padding: 5px 9px;
+JOB_STATE_COLORS = {
+    "queued": "#d79d49", "running": "#6aa8e8", "publishing": "#6aa8e8", "succeeded": "#69c694",
+    "failed": "#e5696a", "cancelled": "#9ba7ba", "interrupted": "#e5696a",
 }
-QPushButton:hover { background: #2e4355; border-color: #5b778a; }
-QPushButton:pressed { background: #395365; }
-QPushButton:disabled { background: #1b2633; color: #758494; border-color: #29394a; }
-QPushButton[primary=true]:enabled { background: #8addbb; color: #0e2923; font-weight: 700; border-color: #8addbb; }
-QPushButton[primary=true]:hover { background: #a1e9cc; }
-QPushButton:checked { background: #2a4c48; border-color: #55977e; }
-QLineEdit:focus, QDoubleSpinBox:focus, QSpinBox:focus, QPushButton:focus { border-color: #82c4ae; }
-QListWidget, QTableWidget, QPlainTextEdit { background: #131d28; border: 1px solid #2b3a4b;
-    border-radius: 4px; selection-background-color: #2e514d; selection-color: #f0fff8; }
-QListWidget::item { padding: 5px; }
-QTableWidget { gridline-color: #263648; alternate-background-color: #172332; }
-QHeaderView::section { background: #223243; color: #b7c8d7; border: 0; padding: 5px; }
-QMenu { background: #1d2b3a; color: #e4ecf1; border: 1px solid #3b5062; }
-QMenu::item { padding: 6px 22px; }
-QMenu::item:selected { background: #2e514d; }
-QScrollBar:vertical, QScrollBar:horizontal { background: #172330; border: 0; }
-QScrollBar:vertical { width: 10px; }
-QScrollBar:horizontal { height: 10px; }
-QScrollBar::handle { background: #486176; border-radius: 4px; min-height: 20px; min-width: 20px; }
-QScrollBar::add-line, QScrollBar::sub-line { width: 0; height: 0; }
-QSplitter::handle { background: #101822; }
-QStatusBar { background: #172330; color: #bac9d6; }
-"""
+STATUS_FILTERS = ["All statuses", "Pending", "Queued", "Processing", "Generated", "Source changed", "Failed",
+                  "Cancelled", "Preview unavailable"]
+MAX_RECENT = 8
 
 
-def label(text, *, muted=False, heading=False):
+def label(text, role=None, *, plain=True):
     widget = QLabel(text)
-    widget.setTextFormat(Qt.TextFormat.PlainText)
-    if muted:
-        widget.setProperty("muted", True)
-    if heading:
-        widget.setObjectName("heading")
+    if plain:
+        widget.setTextFormat(Qt.TextFormat.PlainText)
+    if role:
+        widget.setProperty("role", role)
     return widget
 
 
-def panel():
-    frame = QFrame()
-    frame.setObjectName("panel")
-    return frame
-
-
-def button(text, callback=None, *, primary=False):
-    widget = QPushButton(text)
-    if primary:
-        widget.setProperty("primary", True)
+def tool_button(icon_name, tooltip, callback=None, *, text=None, checkable=False):
+    widget = QToolButton()
+    widget.setIcon(icon(icon_name))
+    widget.setIconSize(QSize(18, 18))
+    widget.setToolTip(tooltip)
+    widget.setAutoRaise(True)
+    widget.setCheckable(checkable)
+    if text:
+        widget.setText(text)
+        widget.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
     if callback:
         widget.clicked.connect(callback)
     return widget
 
 
-def accept_buttons(dialog):
-    buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel)
-    buttons.accepted.connect(dialog.accept)
-    buttons.rejected.connect(dialog.reject)
-    return buttons
+def push_button(text, callback=None, *, primary=False, icon_name=None):
+    widget = QPushButton(text)
+    if primary:
+        widget.setProperty("primary", True)
+    if icon_name:
+        widget.setIcon(icon(icon_name, accent=primary))
+    if callback:
+        widget.clicked.connect(callback)
+    return widget
+
+
+def natural_key(text):
+    return [(0, int(part), "") if part.isdigit() else (1, 0, part.casefold())
+            for part in re.split(r"(\d+)", text) if part]
+
+
+class BuildingItem(QTreeWidgetItem):
+    """Sort "Building 2" before "Building 10"."""
+
+    def __lt__(self, other):
+        column = self.treeWidget().sortColumn() if self.treeWidget() else 0
+        return natural_key(self.text(column)) < natural_key(other.text(column))
 
 
 class SceneSignals(QObject):
@@ -102,27 +96,32 @@ class SceneSignals(QObject):
 
 
 class LoadScene(QRunnable):
-    def __init__(self, project, revision, loader):
+    def __init__(self, project, revision, loader, signals):
         super().__init__()
-        self.project, self.revision, self.loader = project, revision, loader
-        self.signals = SceneSignals()
+        # The window owns the signal object, so it outlives this runnable.
+        self.setAutoDelete(False)
+        self.project, self.revision, self.loader, self.signals = project, revision, loader, signals
 
     def run(self):
         try:
-            scene = self.loader.read(self.project)
+            result = self.loader.read(self.project), None
         except Exception as error:
-            self.signals.ready.emit(self.revision, None, str(error))
-        else:
-            self.signals.ready.emit(self.revision, scene, None)
+            result = None, str(error)
+        try:
+            self.signals.ready.emit(self.revision, *result)
+        except RuntimeError:
+            pass  # The window closed while the scene was loading.
 
 
 class MainWindow(QMainWindow):
     def __init__(self, project_path=None):
         super().__init__()
         self.setWindowTitle("TerraBlender")
-        self.resize(1450, 900)
-        self.setMinimumSize(780, 560)
-        self.setStyleSheet(STYLE)
+        self.setWindowIcon(theme.app_icon())
+        self.resize(1480, 920)
+        self.setMinimumSize(900, 600)
+        self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowTabbedDocks)
+        self.preferences = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "TerraBlender", "TerraBlender")
         self.project = None
         self.scene = None
         self.selected = set()
@@ -133,44 +132,33 @@ class MainWindow(QMainWindow):
         self.job_signature = None
         self.scene_revision = None
         self.scene_task = None
+        self.dismissed_notice = None
         self.scene_loader = SceneLoader()
+        self.scene_signals = SceneSignals(self)
+        self.scene_signals.ready.connect(self.scene_loaded)
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(1)
 
-        workspace = QWidget()
-        workspace.setObjectName("workspace")
-        self.setCentralWidget(workspace)
-        layout = QVBoxLayout(workspace)
-        layout.setContentsMargins(10, 9, 10, 8)
-        layout.setSpacing(7)
-        layout.addWidget(self.top_bar())
-        split = QSplitter(Qt.Orientation.Vertical)
-        layout.addWidget(split, 1)
-        canvases = QSplitter(Qt.Orientation.Horizontal)
-        split.addWidget(canvases)
-        self.source = Viewport(source=True)
-        self.output = Viewport(source=False)
-        canvases.addWidget(self.viewport_panel("Source", self.source, "Georeferenced inputs"))
-        canvases.addWidget(self.viewport_panel("Blender output", self.output, "Published geometry and materials"))
-        canvases.addWidget(self.inspector())
-        canvases.setSizes([500, 500, 290])
-        canvases.setStretchFactor(0, 3)
-        canvases.setStretchFactor(1, 3)
-        canvases.setStretchFactor(2, 1)
-        canvases.setCollapsible(0, False)
-        canvases.setCollapsible(1, False)
-        split.addWidget(self.queue_panel())
-        split.setSizes([650, 200])
-        split.setStretchFactor(0, 5)
-        split.setStretchFactor(1, 1)
+        self.create_actions()
+        self.create_menus()
+        self.create_toolbar()
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.welcome = self.welcome_page()
+        self.stack.addWidget(self.welcome)
+        self.stack.addWidget(self.workspace())
+        self.update_recent_menu()
+        self.buildings_dock = self.dock("Buildings", self.inspector(), Qt.DockWidgetArea.RightDockWidgetArea)
+        self.jobs_dock = self.dock("Jobs", self.queue_panel(), Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.view_menu.addSeparator()
+        self.view_menu.addAction(self.buildings_dock.toggleViewAction())
+        self.view_menu.addAction(self.jobs_dock.toggleViewAction())
+        self.create_status_bar()
         for view in (self.source, self.output):
             view.picked.connect(self.select_in_view)
         self.source.camera_changed.connect(lambda camera: self.sync_camera(self.output, camera))
         self.output.camera_changed.connect(lambda camera: self.sync_camera(self.source, camera))
-        self.status_counts = label("No project open", muted=True)
-        self.statusBar().addPermanentWidget(self.status_counts, 0)
-        self.statusBar().showMessage("Create or open a project to begin.")
-        self.register_shortcuts()
+        self.restore_layout()
         self.update_actions()
         self.poll_timer = QTimer(self)
         self.poll_timer.setInterval(600)
@@ -179,132 +167,405 @@ class MainWindow(QMainWindow):
         if project_path:
             self.guarded(lambda: self.set_project(Project.open(project_path)))
 
-    def top_bar(self):
-        frame = QFrame()
-        frame.setObjectName("topBar")
-        toolbar = QHBoxLayout(frame)
-        toolbar.setContentsMargins(12, 8, 8, 8)
-        toolbar.setSpacing(6)
-        title = label("TerraBlender")
-        title.setObjectName("wordmark")
-        toolbar.addWidget(title)
-        self.project_name = label("No project")
-        self.project_name.setObjectName("projectName")
-        self.project_name.setContentsMargins(10, 0, 0, 0)
-        toolbar.addWidget(self.project_name, 1)
-        toolbar.addWidget(button("New", self.new_project))
-        toolbar.addWidget(button("Open", self.open_project))
-        self.area_button = button("Area", self.choose_area)
-        toolbar.addWidget(self.area_button)
-        self.import_button = button("Import data")
-        import_menu = QMenu(self.import_button)
-        import_menu.addAction("Building footprints or CityGML", lambda: self.import_dialog("import_buildings"))
-        import_menu.addAction("Elevation GeoTIFF", lambda: self.import_dialog("import_raster", "elevation"))
-        import_menu.addAction("Orthophoto GeoTIFF", lambda: self.import_dialog("import_raster", "orthoimage"))
-        self.import_button.setMenu(import_menu)
+    # ----------------------------------------------------------------- layout
+    def action(self, text, callback, icon_name=None, shortcut=None, tip=None):
+        action = QAction(text, self)
+        if icon_name:
+            action.setIcon(icon(icon_name))
+        if shortcut:
+            action.setShortcut(shortcut)
+        if tip:
+            action.setStatusTip(tip)
+            action.setToolTip(tip)
+        action.triggered.connect(lambda checked=False: callback())
+        return action
+
+    def create_actions(self):
+        key = QKeySequence.StandardKey
+        self.new_action = self.action("New project…", self.new_project, "new", key.New, "Create a project in an empty folder")
+        self.open_action = self.action("Open project…", self.open_project, "open", key.Open, "Open an existing project")
+        self.area_action = self.action("Choose area…", self.choose_area, "area", "Ctrl+M",
+                                       "Choose the project area or download open data")
+        self.import_buildings_action = self.action("Buildings or CityGML…", lambda: self.import_dialog("import_buildings"),
+                                                   "buildings", "Ctrl+I", "Import GeoJSON footprints or CityGML")
+        self.import_elevation_action = self.action("Elevation GeoTIFF…", lambda: self.import_dialog("import_raster", "elevation"),
+                                                   "terrain", None, "Import elevation rasters in metres")
+        self.import_photo_action = self.action("Orthophoto GeoTIFF…", lambda: self.import_dialog("import_raster", "orthoimage"),
+                                               "photo", None, "Import aerial imagery")
+        self.settings_action = self.action("Project settings…", self.edit_settings, "settings", "Ctrl+,",
+                                           "Processing, terrain detail and material defaults")
+        self.generate_action = self.action("Generate selected…", lambda: self.generation_dialog("all"), "generate",
+                                           "Ctrl+G", "Generate the selected buildings")
+        self.stage_actions = {stage: self.action(f"Regenerate {name.lower()}…",
+                                                 lambda stage=stage: self.generation_dialog(stage), "regenerate")
+                              for stage, name in (("geometry", "Geometry"), ("materials", "Materials"),
+                                                  ("details", "Façade details"))}
+        self.assemble_action = self.action("Assemble Blender scene", lambda: self.enqueue("assemble", {}), "assemble",
+                                           "Ctrl+B", "Rebuild output/city.blend from the published assets")
+        self.rebuild_terrain_action = self.action("Rebuild terrain", lambda: self.enqueue("rebuild_terrain", {}),
+                                                  "terrain", None, "Resample the terrain at the current detail")
+        self.heights_action = self.action("Align building heights…", self.align_heights, "layers", None,
+                                          "Choose the height reference of CityGML buildings")
+        self.copy_blend_action = self.action("Save city.blend as…", self.copy_blend, "export")
+        self.copy_glb_action = self.action("Save selected building GLB as…", self.copy_glb, "export")
+        self.files_action = self.action("Show project files", self.show_project_files, "folder")
+        self.select_all_action = self.action("Select listed buildings", self.select_listed, "select", key.SelectAll)
+        self.clear_selection_action = self.action("Clear selection", lambda: self.select_in_view(None, False))
+        self.frame_action = self.action("Frame project", self.frame_views, "frame", "Home", "Frame the project from above")
+        self.link_action = QAction(icon("link"), "Link cameras", self)
+        self.link_action.setCheckable(True)
+        self.link_action.setChecked(True)
+        self.link_action.setToolTip("Move both views together")
+        self.layer_actions = {}
+        for layer, text in (("terrain", "Show terrain"), ("buildings", "Show buildings")):
+            action = QAction(text, self)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(lambda visible, layer=layer: self.set_layer(layer, visible))
+            self.layer_actions[layer] = action
+        self.quit_action = self.action("Exit", self.close, None, key.Quit)
+        self.about_action = self.action("About TerraBlender", self.about, "info")
+        self.docs_action = self.action("Documentation", lambda: QDesktopServices.openUrl(
+            QUrl("https://github.com/inimodo/TerraBlender#readme")), None)
+        self.logs_action = self.action("Open worker log", self.open_worker_log, "log")
+
+    def create_menus(self):
+        bar = self.menuBar()
+        files = bar.addMenu("&File")
+        files.addActions([self.new_action, self.open_action])
+        self.recent_menu = files.addMenu("Open recent")
+        files.addSeparator()
+        files.addAction(self.settings_action)
+        files.addAction(self.files_action)
+        files.addSeparator()
+        files.addActions([self.copy_blend_action, self.copy_glb_action])
+        files.addSeparator()
+        files.addAction(self.quit_action)
+        data = bar.addMenu("&Data")
+        data.addAction(self.area_action)
+        data.addSeparator()
+        data.addActions([self.import_buildings_action, self.import_elevation_action, self.import_photo_action])
+        data.addSeparator()
+        data.addActions([self.heights_action, self.rebuild_terrain_action])
+        build = bar.addMenu("&Generate")
+        build.addAction(self.generate_action)
+        build.addActions(list(self.stage_actions.values()))
+        build.addSeparator()
+        build.addAction(self.assemble_action)
+        self.view_menu = bar.addMenu("&View")
+        self.view_menu.addActions([self.frame_action, self.link_action])
+        self.view_menu.addSeparator()
+        self.view_menu.addActions(list(self.layer_actions.values()))
+        self.view_menu.addSeparator()
+        self.view_menu.addActions([self.select_all_action, self.clear_selection_action])
+        help_menu = bar.addMenu("&Help")
+        help_menu.addActions([self.docs_action, self.logs_action])
+        help_menu.addSeparator()
+        help_menu.addAction(self.about_action)
+        self.update_recent_menu()
+
+    def create_toolbar(self):
+        toolbar = QToolBar("Main toolbar")
+        toolbar.setObjectName("mainToolbar")
+        toolbar.setMovable(False)
+        toolbar.setIconSize(QSize(18, 18))
+        toolbar.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.addToolBar(Qt.ToolBarArea.TopToolBarArea, toolbar)
+        brand = QLabel()
+        brand.setPixmap(theme.app_icon().pixmap(QSize(22, 22)))
+        brand.setContentsMargins(4, 0, 6, 0)
+        toolbar.addWidget(brand)
+        self.project_name = label("No project", "heading")
+        self.project_name.setContentsMargins(0, 0, 12, 0)
+        toolbar.addWidget(self.project_name)
+        toolbar.addSeparator()
+        toolbar.addAction(self.new_action)
+        toolbar.addAction(self.open_action)
+        toolbar.addSeparator()
+        toolbar.addAction(self.area_action)
+        self.import_button = QToolButton()
+        self.import_button.setText("Import")
+        self.import_button.setIcon(icon("import"))
+        self.import_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.import_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(self.import_button)
+        menu.addActions([self.import_buildings_action, self.import_elevation_action, self.import_photo_action])
+        self.import_button.setMenu(menu)
         toolbar.addWidget(self.import_button)
-        self.settings_button = button("Project settings", self.edit_settings)
-        toolbar.addWidget(self.settings_button)
-        self.export_button = button("Export")
+        toolbar.addSeparator()
+        self.toolbar_generate = QToolButton()
+        self.toolbar_generate.setObjectName("primaryTool")
+        self.toolbar_generate.setDefaultAction(self.generate_action)
+        self.toolbar_generate.setText("Generate")
+        self.toolbar_generate.setIcon(icon("generate", accent=True))
+        self.toolbar_generate.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        toolbar.addWidget(self.toolbar_generate)
+        self.export_button = QToolButton()
+        self.export_button.setText("Export")
+        self.export_button.setIcon(icon("export"))
+        self.export_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.export_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.export_button)
-        menu.addAction("Assemble Blender scene", lambda: self.enqueue("assemble", {}))
-        self.copy_blend_action = menu.addAction("Copy city.blend…", self.copy_blend)
-        self.copy_glb_action = menu.addAction("Copy selected building GLB…", self.copy_glb)
+        menu.addActions([self.assemble_action, self.copy_blend_action, self.copy_glb_action])
         menu.addSeparator()
-        menu.addAction("Show project files", self.show_project_files)
+        menu.addAction(self.files_action)
         self.export_button.setMenu(menu)
         toolbar.addWidget(self.export_button)
-        return frame
+        spacer = QWidget()
+        spacer.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+        toolbar.addWidget(spacer)
+        toolbar.addAction(self.settings_action)
 
-    def viewport_panel(self, name, view, description):
-        frame = panel()
+    def welcome_page(self):
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.addStretch(1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        card = QFrame()
+        card.setObjectName("welcomeCard")
+        card.setFixedWidth(560)
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(32, 30, 32, 28)
+        layout.setSpacing(10)
+        logo = QLabel()
+        logo.setPixmap(theme.app_icon().pixmap(QSize(72, 72)))
+        layout.addWidget(logo)
+        layout.addWidget(label("TerraBlender", "title"))
+        layout.addWidget(label("Turn open geographic data into an editable, georeferenced Blender scene. "
+                               "Each project keeps its sources, cache, assets and output together in one folder.",
+                               "muted"))
+        layout.itemAt(layout.count() - 1).widget().setWordWrap(True)
+        buttons = QHBoxLayout()
+        buttons.setSpacing(8)
+        buttons.addWidget(push_button("New project…", self.new_project, primary=True, icon_name="new"))
+        buttons.addWidget(push_button("Open project…", self.open_project, icon_name="open"))
+        buttons.addStretch()
+        layout.addSpacing(6)
+        layout.addLayout(buttons)
+        layout.addSpacing(10)
+        layout.addWidget(label("RECENT PROJECTS", "section"))
+        self.recent_list = QListWidget()
+        self.recent_list.setObjectName("recent")
+        self.recent_list.setMinimumHeight(170)
+        self.recent_list.itemActivated.connect(lambda item: self.open_path(item.data(Qt.ItemDataRole.UserRole)))
+        layout.addWidget(self.recent_list)
+        self.no_recent = label("Projects you open appear here.", "faint")
+        layout.addWidget(self.no_recent)
+        blender = find_blender()
+        status = label(f"Blender · {blender}" if blender else
+                       "Blender was not found. Install Blender 4.3 or later or set TERRABLENDER_BLENDER.",
+                       "faint" if blender else "muted")
+        status.setWordWrap(True)
+        layout.addWidget(status)
+        row.addWidget(card)
+        row.addStretch(1)
+        outer.addLayout(row)
+        outer.addStretch(2)
+        return page
+
+    def workspace(self):
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(8, 8, 4, 4)
+        layout.setSpacing(8)
+        self.notice = QFrame()
+        self.notice.setObjectName("notice")
+        notice_layout = QHBoxLayout(self.notice)
+        notice_layout.setContentsMargins(10, 6, 6, 6)
+        warning = QLabel()
+        warning.setPixmap(icon("warning").pixmap(QSize(18, 18)))
+        notice_layout.addWidget(warning)
+        self.notice_text = label("")
+        self.notice_text.setWordWrap(True)
+        notice_layout.addWidget(self.notice_text, 1)
+        notice_layout.addWidget(push_button("Align heights…", self.align_heights))
+        dismiss = tool_button("close", "Dismiss", self.dismiss_notice)
+        notice_layout.addWidget(dismiss)
+        self.notice.hide()
+        layout.addWidget(self.notice)
+        canvases = QSplitter(Qt.Orientation.Horizontal)
+        canvases.setChildrenCollapsible(False)
+        self.source = Viewport(source=True)
+        self.output = Viewport(source=False)
+        canvases.addWidget(self.viewport_panel("Source", "Georeferenced inputs", self.source))
+        canvases.addWidget(self.viewport_panel("Blender output", "Published geometry and materials", self.output))
+        canvases.setSizes([600, 600])
+        layout.addWidget(canvases, 1)
+        return page
+
+    def viewport_panel(self, name, description, view):
+        frame = QFrame()
+        frame.setObjectName("viewPanel")
         layout = QVBoxLayout(frame)
-        layout.setContentsMargins(5, 5, 5, 5)
-        titlebar = QHBoxLayout()
-        titlebar.setContentsMargins(5, 0, 1, 0)
-        titlebar.addWidget(label(name, heading=True))
-        titlebar.addWidget(label(description, muted=True), 1)
-        fit = button("Top view", lambda: view.frame(self.scene.bounds if self.scene else None))
-        fit.setToolTip("Frame the project from above")
-        titlebar.addWidget(fit)
-        layout.addLayout(titlebar)
+        layout.setContentsMargins(1, 1, 1, 1)
+        layout.setSpacing(0)
+        header = QFrame()
+        header.setObjectName("panelHeader")
+        bar = QHBoxLayout(header)
+        bar.setContentsMargins(12, 5, 6, 5)
+        bar.setSpacing(6)
+        bar.addWidget(label(name, "heading"))
+        bar.addWidget(label(description, "faint"), 1)
+        layers = tool_button("layers", "Layers")
+        layers.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        menu = QMenu(layers)
+        for layer, text in (("terrain", "Terrain"), ("buildings", "Buildings")):
+            action = menu.addAction(text)
+            action.setCheckable(True)
+            action.setChecked(True)
+            action.toggled.connect(lambda visible, layer=layer, view=view: view.set_layer(layer, visible))
+        layers.setMenu(menu)
+        bar.addWidget(layers)
+        bar.addWidget(tool_button("frame", "Frame the project from above",
+                                  lambda: view.frame(self.scene.bounds if self.scene else None)))
+        layout.addWidget(header)
         layout.addWidget(view, 1)
         return frame
 
+    def dock(self, title, widget, area):
+        dock = QDockWidget(title, self)
+        dock.setObjectName(f"{title.lower()}Dock")
+        dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
+                         | QDockWidget.DockWidgetFeature.DockWidgetClosable
+                         | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
+        dock.setWidget(widget)
+        self.addDockWidget(area, dock)
+        return dock
+
     def inspector(self):
-        frame = panel()
-        frame.setMinimumWidth(210)
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(9, 8, 9, 8)
-        layout.addWidget(label("Buildings", heading=True))
+        widget = QWidget()
+        widget.setMinimumWidth(280)
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(10, 8, 10, 10)
+        layout.setSpacing(8)
+        filters = QHBoxLayout()
         self.search = QLineEdit()
-        self.search.setPlaceholderText("Filter by building or street")
+        self.search.setPlaceholderText("Search name, street or ID")
+        self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
+        self.search.setClearButtonEnabled(True)
         self.search.textChanged.connect(self.rebuild_building_list)
-        layout.addWidget(self.search)
-        self.building_list = QListWidget()
+        filters.addWidget(self.search, 1)
+        self.status_filter = QComboBox()
+        self.status_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.status_filter.addItems(STATUS_FILTERS)
+        self.status_filter.setToolTip("Filter by generation status")
+        self.status_filter.currentIndexChanged.connect(self.rebuild_building_list)
+        filters.addWidget(self.status_filter)
+        layout.addLayout(filters)
+        self.building_list = QTreeWidget()
         self.building_list.setAccessibleName("Project buildings")
+        self.building_list.setHeaderLabels(["Building", "Status"])
+        self.building_list.setRootIsDecorated(False)
+        self.building_list.setUniformRowHeights(True)
+        self.building_list.setAlternatingRowColors(True)
+        self.building_list.setSortingEnabled(True)
+        self.building_list.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.building_list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.building_list.header().setStretchLastSection(False)
+        self.building_list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        self.building_list.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         self.building_list.itemSelectionChanged.connect(self.select_from_list)
         layout.addWidget(self.building_list, 3)
-        bar = QHBoxLayout()
-        select_all = button("Select listed", self.select_listed)
-        bar.addWidget(select_all)
-        self.link = QCheckBox("Link views")
-        self.link.setChecked(True)
-        bar.addWidget(self.link)
-        layout.addLayout(bar)
-        self.inspector_text = QPlainTextEdit()
-        self.inspector_text.setAccessibleName("Selection metadata and provenance")
-        self.inspector_text.setReadOnly(True)
-        self.inspector_text.setMinimumHeight(72)
-        self.inspector_text.setMaximumHeight(155)
-        layout.addWidget(self.inspector_text, 2)
-        self.generate_button = button("Generate selected", lambda: self.generation_dialog("all"), primary=True)
+        row = QHBoxLayout()
+        self.list_summary = label("", "faint")
+        row.addWidget(self.list_summary, 1)
+        row.addWidget(push_button("Select listed", self.select_listed))
+        layout.addLayout(row)
+        layout.addWidget(label("PROPERTIES", "section"))
+        self.properties = QTreeWidget()
+        self.properties.setAccessibleName("Selection metadata and provenance")
+        self.properties.setHeaderHidden(True)
+        self.properties.setColumnCount(2)
+        self.properties.setRootIsDecorated(False)
+        self.properties.setWordWrap(True)
+        self.properties.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.properties.header().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
+        self.properties.header().setStretchLastSection(True)
+        self.properties.setMinimumHeight(120)
+        layout.addWidget(self.properties, 2)
+        self.generate_button = push_button("Generate selected", lambda: self.generation_dialog("all"),
+                                           primary=True, icon_name="generate")
         layout.addWidget(self.generate_button)
-        self.stage_button = button("Regenerate stage")
+        self.stage_button = push_button("Regenerate stage", icon_name="regenerate")
         stages = QMenu(self.stage_button)
-        for name, stage in (("Geometry", "geometry"), ("Materials", "materials"), ("Façade details", "details")):
-            stages.addAction(name, lambda checked=False, stage=stage: self.generation_dialog(stage))
+        stages.addActions(list(self.stage_actions.values()))
         self.stage_button.setMenu(stages)
         layout.addWidget(self.stage_button)
-        return frame
+        return widget
 
     def queue_panel(self):
-        frame = panel()
-        layout = QVBoxLayout(frame)
-        layout.setContentsMargins(8, 5, 8, 6)
+        widget = QWidget()
+        layout = QVBoxLayout(widget)
+        layout.setContentsMargins(8, 4, 8, 6)
+        layout.setSpacing(4)
         header = QHBoxLayout()
-        header.addWidget(label("Job queue", heading=True), 1)
-        self.pause_button = button("Pause queue", self.toggle_queue)
-        self.cancel_button = button("Cancel job", lambda: self.job_action("cancel"))
-        self.retry_button = button("Retry", lambda: self.job_action("retry"))
-        self.log_button = button("View log", lambda: self.job_action("log"))
+        self.queue_summary = label("No jobs", "faint")
+        header.addWidget(self.queue_summary, 1)
+        self.pause_button = tool_button("pause", "Pause or resume the queue", self.toggle_queue, text="Pause queue")
+        self.cancel_button = tool_button("cancel", "Cancel the selected job", lambda: self.job_action("cancel"), text="Cancel")
+        self.retry_button = tool_button("retry", "Run the selected job again", lambda: self.job_action("retry"), text="Retry")
+        self.log_button = tool_button("log", "Show the job log", lambda: self.job_action("log"), text="Log")
         for control in (self.pause_button, self.cancel_button, self.retry_button, self.log_button):
             header.addWidget(control)
         layout.addLayout(header)
-        self.queue = QTableWidget(0, 5)
-        self.queue.setHorizontalHeaderLabels(["Job", "Building", "Status", "Progress", "Device"])
+        self.queue = QTableWidget(0, 6)
+        self.queue.setHorizontalHeaderLabels(["Job", "Building", "Status", "Progress", "Device", "Started"])
         self.queue.setAlternatingRowColors(True)
+        self.queue.setShowGrid(False)
         self.queue.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.queue.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.queue.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.queue.verticalHeader().hide()
-        self.queue.verticalHeader().setDefaultSectionSize(24)
+        self.queue.verticalHeader().setDefaultSectionSize(26)
+        self.queue.horizontalHeader().setHighlightSections(False)
+        self.queue.horizontalHeader().setDefaultAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
         self.queue.horizontalHeader().setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
         self.queue.horizontalHeader().setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
         self.queue.itemSelectionChanged.connect(self.update_actions)
         self.queue.cellDoubleClicked.connect(lambda *_: self.job_action("log"))
         layout.addWidget(self.queue)
-        return frame
+        return widget
 
-    def register_shortcuts(self):
-        for shortcut, callback in ((QKeySequence.StandardKey.New, self.new_project),
-                                   (QKeySequence.StandardKey.Open, self.open_project)):
-            action = QAction(self)
-            action.setShortcut(shortcut)
-            action.triggered.connect(callback)
-            self.addAction(action)
+    def create_status_bar(self):
+        status = self.statusBar()
+        status.setSizeGripEnabled(False)
+        self.renderer_badge = label("", "faint")
+        self.crs_badge = label("No project")
+        self.crs_badge.setObjectName("badge")
+        self.terrain_badge = label("")
+        self.terrain_badge.setObjectName("badge")
+        self.terrain_badge.hide()
+        self.status_counts = label("")
+        self.status_counts.setObjectName("badge")
+        self.status_counts.hide()
+        for widget in (self.renderer_badge, self.terrain_badge, self.crs_badge, self.status_counts):
+            status.addPermanentWidget(widget)
+        status.showMessage("Create or open a project to begin.")
 
+    def restore_layout(self):
+        geometry = self.preferences.value("window/geometry")
+        state = self.preferences.value("window/state")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        if state is not None:
+            self.restoreState(state)
+        else:
+            self.resizeDocks([self.buildings_dock], [330], Qt.Orientation.Horizontal)
+            self.resizeDocks([self.jobs_dock], [190], Qt.Orientation.Vertical)
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        theme.style_window(self)
+
+    def closeEvent(self, event):
+        self.preferences.setValue("window/geometry", self.saveGeometry())
+        self.preferences.setValue("window/state", self.saveState())
+        for view in (self.source, self.output):
+            view.release_flight()
+        super().closeEvent(event)
+
+    # --------------------------------------------------------------- projects
     def guarded(self, callback):
         try:
             return callback()
@@ -312,26 +573,63 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "TerraBlender", str(error))
             return None
 
+    def recent_projects(self):
+        values = self.preferences.value("recent", []) or []
+        values = [values] if isinstance(values, str) else list(values)
+        return [path for path in values if (Path(path) / "project.db").is_file()]
+
+    def remember(self, project):
+        paths = [str(project.path)] + [path for path in self.recent_projects() if path != str(project.path)]
+        self.preferences.setValue("recent", paths[:MAX_RECENT])
+        self.update_recent_menu()
+
+    def update_recent_menu(self):
+        paths = self.recent_projects()
+        self.recent_menu.clear()
+        for path in paths:
+            self.recent_menu.addAction(icon("folder"), path, lambda path=path: self.open_path(path))
+        self.recent_menu.setEnabled(bool(paths))
+        if hasattr(self, "recent_list"):
+            self.recent_list.clear()
+            for path in paths:
+                item = QListWidgetItem(icon("folder"), f"{Path(path).name}\n{path}")
+                item.setData(Qt.ItemDataRole.UserRole, path)
+                item.setToolTip(path)
+                self.recent_list.addItem(item)
+            self.recent_list.setVisible(bool(paths))
+            self.no_recent.setVisible(not paths)
+
+    def open_path(self, path):
+        self.guarded(lambda: self.set_project(Project.open(path)))
+
     def new_project(self):
-        directory = QFileDialog.getExistingDirectory(self, "Choose an empty project directory")
+        directory = QFileDialog.getExistingDirectory(self, "Choose an empty folder for the new project")
         if directory:
             self.guarded(lambda: self.set_project(Project.create(directory)))
 
     def open_project(self):
-        directory = QFileDialog.getExistingDirectory(self, "Open a TerraBlender project")
+        directory = QFileDialog.getExistingDirectory(self, "Open a TerraBlender project folder")
         if directory:
-            self.guarded(lambda: self.set_project(Project.open(directory)))
+            self.open_path(directory)
 
     def set_project(self, project):
         self.project, self.scene = project, None
-        self.project_name.setText(project.settings()["name"])
-        self.setWindowTitle(f"TerraBlender · {project.settings()['name']}")
+        name = project.settings()["name"]
+        self.project_name.setText(name)
+        self.setWindowTitle(f"{name} · TerraBlender")
         self.scene_revision, self.job_signature = None, None
+        self.dismissed_notice = None
         self.selected.clear()
         self.buildings.clear()
         self.search.clear()
+        self.notice.hide()
         for view in (self.source, self.output):
             view.set_scene([], {}, None)
+        self.stack.setCurrentIndex(1)
+        self.crs_badge.setText(f"{project.settings()['crs']} · metres" if project.settings()["crs"]
+                               else "CRS set on first import")
+        self.statusBar().showMessage(f"Opened {project.path}", 6000)
+        self.remember(project)
         self.rebuild_building_list()
         self.worker_failures.discard(project.path)
         self.refresh()
@@ -339,9 +637,18 @@ class MainWindow(QMainWindow):
             self.ensure_worker()
 
     def sync_camera(self, target, camera):
-        if self.link.isChecked():
+        if self.link_action.isChecked():
             target.set_camera(camera)
 
+    def set_layer(self, layer, visible):
+        for view in (self.source, self.output):
+            view.set_layer(layer, visible)
+
+    def frame_views(self):
+        for view in (self.source, self.output):
+            view.frame(self.scene.bounds if self.scene else None)
+
+    # ------------------------------------------------------------------ data
     def choose_area(self):
         if not self.project:
             return
@@ -370,92 +677,91 @@ class MainWindow(QMainWindow):
                 self.statusBar().showMessage("Project area saved.", 6000)
 
     def import_dialog(self, kind, raster_kind=None):
-        filters = ("Buildings (*.geojson *.json *.gml *.xml *.citygml)" if kind == "import_buildings"
-                   else "GeoTIFF (*.tif *.tiff)")
+        if not self.project:
+            return
+        filters = ("Building data (*.gml *.citygml *.xml *.geojson *.json);;CityGML (*.gml *.citygml *.xml);;"
+                   "GeoJSON (*.geojson *.json)" if kind == "import_buildings" else "GeoTIFF (*.tif *.tiff)")
+        last = self.preferences.value("import/directory", "")
         if raster_kind:
-            paths, _ = QFileDialog.getOpenFileNames(self, "Import GeoTIFF files", "", filters)
+            paths, _ = QFileDialog.getOpenFileNames(self, "Import GeoTIFF files", last, filters)
         else:
-            path, _ = QFileDialog.getOpenFileName(self, "Import source data", "", filters)
+            path, _ = QFileDialog.getOpenFileName(self, "Import building data", last, filters)
             paths = [path] if path else []
+        if paths:
+            self.preferences.setValue("import/directory", str(Path(paths[0]).parent))
         for path in paths:
             if not self.confirm_import(path, kind, raster_kind):
                 break
 
     def confirm_import(self, path, kind, raster_kind):
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Source information")
-        form = QFormLayout(dialog)
-        form.addRow(label(Path(path).name, heading=True))
-        licence = QLineEdit()
-        licence.setPlaceholderText("Enter the licence or source attribution")
-        form.addRow("Licence / attribution", licence)
-        crs = QLineEdit()
-        crs.setPlaceholderText("Use the file’s CRS or WGS 84 for GeoJSON")
-        if kind == "import_buildings":
-            form.addRow("Override source CRS", crs)
-        fields = {}
         if raster_kind:
             try:
                 native = geographic_bounds(Path(path))
             except (OSError, ValueError) as error:
                 QMessageBox.warning(self, "GeoTIFF import", str(error))
-                return
-            form.addRow(label("Confirm or edit the WGS 84 bounds (degrees).", muted=True))
-            for name, value in zip(("West", "South", "East", "North"), native or [0.] * 4):
-                spin = QDoubleSpinBox()
-                limit = 180 if name in {"West", "East"} else 90
-                spin.setDecimals(9)
-                spin.setRange(-limit, limit)
-                spin.setValue(value)
-                fields[name] = spin
-            for name in ("North", "South", "East", "West"):
-                form.addRow(name, fields[name])
-        if raster_kind == "elevation":
-            form.addRow(label("Use a single-band elevation raster with heights in metres.", muted=True))
-        form.addRow(accept_buttons(dialog))
-        while dialog.exec() == QDialog.DialogCode.Accepted:
-            payload = {"path": path, "kind": raster_kind, "licence": licence.text(), "crs": crs.text().strip() or None}
-            if fields:
-                try:
-                    region = Region(*(fields[key].value() for key in ("West", "South", "East", "North")))
-                except ValueError as error:
-                    QMessageBox.warning(self, "Raster bounds", str(error))
-                    continue
-                payload["bounds"] = region.values()
-            self.enqueue(kind, payload)
-            return True
-        return False
+                return False
+            payload = dialogs.raster_dialog(self, path, raster_kind, native)
+        else:
+            payload = dialogs.import_buildings_dialog(self, path)
+        if payload is None:
+            return False
+        self.enqueue(kind, payload)
+        return True
+
+    def citygml_sources(self):
+        source_ids = {row["source_id"] for row in self.buildings.values() if row["surfaces"]}
+        if not self.project or not source_ids:
+            return []
+        with self.project.connect() as connection:
+            rows = connection.execute(
+                f"SELECT id, path, metadata FROM sources WHERE id IN ({','.join('?' * len(source_ids))})",
+                sorted(source_ids)).fetchall()
+        sources = []
+        for row in rows:
+            metadata = json.loads(row["metadata"])
+            sources.append({"id": row["id"], "path": row["path"], "filename": metadata["filename"],
+                            "crs": metadata.get("crs"), "licence": metadata.get("licence", ""),
+                            "vertical": vertical_setting(metadata)})
+        return sources
+
+    def align_heights(self):
+        sources = self.citygml_sources()
+        if not sources:
+            QMessageBox.information(self, "Building heights", "Import CityGML buildings with measured surfaces first.")
+            return
+        setting = dialogs.heights_dialog(self, sources, self.scene.height_mismatch if self.scene else None)
+        if setting is None:
+            return
+        for source in sources:
+            licence = "" if source["licence"] == "Unspecified by the importer" else source["licence"]
+            self.enqueue("import_buildings", {"path": str(self.project.file(source["path"])),
+                                              "filename": source["filename"], "crs": source["crs"],
+                                              "licence": licence, "vertical": setting})
+        self.dismiss_notice()
+
+    def dismiss_notice(self):
+        self.notice.hide()
+        if self.scene and self.scene.height_mismatch:
+            self.dismissed_notice = round(self.scene.height_mismatch["median"], 1)
 
     def edit_settings(self):
         if not self.project:
             return
         settings = self.project.settings()
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Project settings")
-        form = QFormLayout(dialog)
-        name = QLineEdit(settings["name"])
-        cores = QSpinBox()
-        cores.setRange(1, 8)
-        cores.setValue(settings["cpu_workers"])
-        devices = QLineEdit(", ".join(map(str, settings["cuda_devices"])))
-        devices.setPlaceholderText("Optional device indices, e.g. 0, 1")
-        form.addRow("Name", name)
-        form.addRow("Parallel CPU jobs", cores)
-        form.addRow("CUDA devices", devices)
-        form.addRow("Projected CRS", label(settings["crs"] or "Set on the first import"))
-        form.addRow(label("Import, geometry, and Blender jobs run on CPU.", muted=True))
-        form.addRow(accept_buttons(dialog))
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            def save():
-                indices = [int(value.strip()) for value in devices.text().split(",") if value.strip()]
-                if len(indices) != len(set(indices)) or any(index < 0 for index in indices):
-                    raise ValueError("Enter distinct non-negative CUDA device indices.")
-                updated = self.project.mutate_settings(lambda data: data.update(
-                    name=name.text().strip() or settings["name"], cpu_workers=cores.value(), cuda_devices=indices))
-                self.project_name.setText(updated["name"])
-                self.setWindowTitle(f"TerraBlender · {updated['name']}")
+        changes = dialogs.settings_dialog(self, settings)
+        if changes is None:
+            return
 
-            self.guarded(save)
+        def save():
+            updated = self.project.mutate_settings(lambda data: data.update(changes))
+            self.project_name.setText(updated["name"])
+            self.setWindowTitle(f"{updated['name']} · TerraBlender")
+            previous = settings.get("terrain_detail") or "high"
+            if changes["terrain_detail"] != previous and self.project.state("terrain"):
+                self.enqueue("rebuild_terrain", {})
+                self.statusBar().showMessage("Rebuilding the terrain at the new detail.", 8000)
+
+        self.guarded(save)
 
     def generation_dialog(self, stage):
         if not self.selected or not self.project:
@@ -465,40 +771,17 @@ class MainWindow(QMainWindow):
             asset = self.buildings[next(iter(self.selected))].get("asset_settings")
             if asset:
                 defaults = {**defaults, **json.loads(asset)}
-        dialog = QDialog(self)
-        dialog.setWindowTitle("Building generation")
-        form = QFormLayout(dialog)
-        form.addRow(label(f"{len(self.selected)} selected · {stage.title()} stage", heading=True))
-        wall = QLineEdit(defaults["wall_color"])
-        roof = QLineEdit(defaults["roof_color"])
-        height = QDoubleSpinBox()
-        height.setRange(0.1, 2000)
-        height.setSuffix(" m")
-        height.setValue(defaults["estimated_height"])
-        allow_height = QCheckBox("Allow an estimate when source height is missing")
-        allow_height.setChecked(defaults["allow_estimates"])
-        details = QCheckBox("Add inferred windows and doors to footprint extrusions")
-        details.setChecked(defaults["facade_details"])
-        if stage in {"all", "geometry"}:
-            form.addRow(allow_height)
-            form.addRow("Estimated height", height)
-        if stage in {"all", "geometry", "materials"}:
-            form.addRow("Wall color (hex)", wall)
-            form.addRow("Roof color (hex)", roof)
-        if stage in {"all", "geometry", "details"}:
-            form.addRow(details)
-        form.addRow(accept_buttons(dialog))
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            options = {"wall_color": wall.text().strip(), "roof_color": roof.text().strip(),
-                       "estimated_height": height.value(), "allow_estimates": allow_height.isChecked(),
-                       "facade_details": details.isChecked()}
-            self.enqueue("generate", {"stage": stage, "options": options}, sorted(self.selected))
+        result = dialogs.generation_dialog(self, len(self.selected), stage, defaults)
+        if result:
+            chosen, options = result
+            self.enqueue("generate", {"stage": chosen, "options": options}, sorted(self.selected))
 
     def enqueue(self, kind, payload, building_ids=None):
         if not self.project:
             return
         self.worker_failures.discard(self.project.path)
         self.guarded(lambda: self.project.enqueue(kind, payload, building_ids))
+        self.jobs_dock.show()
         self.refresh()
 
     def ensure_worker(self):
@@ -511,14 +794,15 @@ class MainWindow(QMainWindow):
         try:
             with project.file("logs/worker.log").open("a", encoding="utf-8") as log:
                 self.projects_running[project.path] = subprocess.Popen(
-                    [sys.executable, "-m", "terrablender", "--worker", str(project.path)],
+                    [worker_python(), "-m", "terrablender", "--worker", str(project.path)],
                     cwd=project.path, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                    start_new_session=os.name != "nt",
+                    **background_flags(),
                 )
         except OSError as error:
             self.worker_failures.add(project.path)
             self.statusBar().showMessage(f"The worker could not start. {error}")
 
+    # --------------------------------------------------------------- refresh
     def refresh(self):
         for path, worker in list(self.projects_running.items()):
             status = worker.poll()
@@ -527,11 +811,14 @@ class MainWindow(QMainWindow):
                 if status:
                     self.worker_failures.add(path)
                     self.statusBar().showMessage("The background worker stopped. See logs/worker.log in the project.")
+        if self.source.renderer or self.source.software_only:
+            self.renderer_badge.setText(self.source.renderer_name)
         if not self.project:
             return
         rows = self.project.jobs()
         paused = self.project.state("queue_paused", False)
         self.pause_button.setText("Resume queue" if paused else "Pause queue")
+        self.pause_button.setIcon(icon("play" if paused else "pause"))
         if not paused and any(row["state"] == "queued" for row in rows):
             self.ensure_worker()
         if rows != self.job_signature:
@@ -540,8 +827,7 @@ class MainWindow(QMainWindow):
         revision = (self.project.path, self.project.revision())
         if revision != self.scene_revision and self.scene_task is None:
             self.scene_revision = revision
-            self.scene_task = LoadScene(self.project, revision, self.scene_loader)
-            self.scene_task.signals.ready.connect(self.scene_loaded)
+            self.scene_task = LoadScene(self.project, revision, self.scene_loader, self.scene_signals)
             self.thread_pool.start(self.scene_task)
 
     def scene_loaded(self, revision, scene, error):
@@ -564,32 +850,67 @@ class MainWindow(QMainWindow):
             self.source.frame(scene.bounds)
             self.output.frame(scene.bounds)
         self.rebuild_building_list()
-        self.status_counts.setText(f"{len(self.buildings)} buildings  ·  {sum(bool(row['active_version']) for row in scene.buildings)} generated")
+        generated = sum(bool(row["active_version"]) for row in scene.buildings)
+        self.status_counts.setText(f"{len(self.buildings)} buildings · {generated} generated")
+        self.status_counts.setVisible(bool(self.buildings))
+        settings = self.project.settings()
+        self.crs_badge.setText(f"{settings['crs']} · metres" if settings["crs"] else "CRS set on first import")
+        info = scene.terrain_info
+        if info:
+            spacing = f"{info['spacing']:.2f} m" if info["spacing"] else "imagery only"
+            detail = TERRAIN_DETAIL.get(settings.get("terrain_detail") or "high", TERRAIN_DETAIL["high"])[0]
+            count = info["vertices"]
+            vertices = f"{count / 1e6:.1f} M" if count >= 1e6 else f"{count / 1e3:.0f} K" if count >= 1e3 else str(count)
+            self.terrain_badge.setText(f"Terrain {spacing} · {vertices} vertices · {detail}")
+            self.terrain_badge.setToolTip("Finest elevation sample spacing in the project CRS. Change the detail "
+                                          "in Project settings.")
+        self.terrain_badge.setVisible(bool(info))
+        mismatch = scene.height_mismatch
+        if mismatch and round(mismatch["median"], 1) != self.dismissed_notice:
+            direction = "below" if mismatch["median"] > 0 else "above"
+            self.notice_text.setText(
+                f"CityGML buildings sit a median {abs(mismatch['median']):.1f} m {direction} the terrain, so they "
+                "may be hidden. The building file and the elevation model probably use different height systems.")
+            self.notice.show()
+        elif not mismatch:
+            self.notice.hide()
+        self.heights_action.setEnabled(any(row["surfaces"] for row in scene.buildings))
         if scene.warnings:
             self.statusBar().showMessage(scene.warnings[0], 12000)
-        elif self.project.settings()["crs"]:
-            self.statusBar().showMessage(f"{self.project.settings()['crs']}  ·  Metres  ·  {self.project.path.name}")
+        elif settings["crs"]:
+            self.statusBar().showMessage(f"{self.project.path}", 8000)
+        self.update_actions()
 
+    # ------------------------------------------------------------- selection
     def rebuild_building_list(self):
         query = self.search.text().casefold().strip()
+        wanted = self.status_filter.currentText() if self.status_filter.currentIndex() > 0 else None
+        shown = 0
         with QSignalBlocker(self.building_list):
+            self.building_list.setSortingEnabled(False)
             self.building_list.clear()
             for identity, row in self.buildings.items():
                 properties = json.loads(row["properties"])
                 street = str(properties.get("addr:street") or properties.get("street") or "")
+                status = row["display_status"]
                 if query and query not in f"{row['name']} {street} {row['external_id']}".casefold():
                     continue
-                status = row["display_status"]
-                item = QListWidgetItem(f"{row['name']}  ·  {status}")
-                item.setData(Qt.ItemDataRole.UserRole, identity)
-                item.setForeground(QColor(STATUS_COLORS[status]))
-                item.setToolTip(f"{row['provider']} / {row['external_id']}")
-                self.building_list.addItem(item)
+                if wanted and status != wanted:
+                    continue
+                item = BuildingItem([row["name"], status])
+                item.setData(0, Qt.ItemDataRole.UserRole, identity)
+                item.setIcon(1, dot(STATUS_COLORS[status]))
+                item.setToolTip(0, f"{row['provider']} / {row['external_id']}" + (f"\n{street}" if street else ""))
+                self.building_list.addTopLevelItem(item)
                 item.setSelected(identity in self.selected)
+                shown += 1
+            self.building_list.setSortingEnabled(True)
+        total = len(self.buildings)
+        self.list_summary.setText(f"{shown} of {total} shown" if shown != total else f"{total} buildings" if total else "")
         self.selection_changed(update_list=False)
 
     def select_from_list(self):
-        self.selected = {item.data(Qt.ItemDataRole.UserRole) for item in self.building_list.selectedItems()}
+        self.selected = {item.data(0, Qt.ItemDataRole.UserRole) for item in self.building_list.selectedItems()}
         self.selection_changed(update_list=False)
 
     def select_listed(self):
@@ -605,34 +926,59 @@ class MainWindow(QMainWindow):
     def selection_changed(self, update_list=True):
         if update_list:
             with QSignalBlocker(self.building_list):
-                for index in range(self.building_list.count()):
-                    item = self.building_list.item(index)
-                    item.setSelected(item.data(Qt.ItemDataRole.UserRole) in self.selected)
+                for index in range(self.building_list.topLevelItemCount()):
+                    item = self.building_list.topLevelItem(index)
+                    item.setSelected(item.data(0, Qt.ItemDataRole.UserRole) in self.selected)
         for view in (self.source, self.output):
             view.set_selection(self.selected)
+        self.show_properties()
+        self.update_actions()
+
+    def show_properties(self):
+        rows = []
         if len(self.selected) == 1:
             row = self.buildings[next(iter(self.selected))]
             metadata = json.loads(row["source_metadata"])
             asset = json.loads(row["asset_settings"]) if row["asset_settings"] else {}
-            facts = [row["name"], f"{row['provider']} / {row['external_id']}", f"Stable ID {row['id']}",
-                     f"Licence {metadata['licence']}"]
+            rows = [("Name", row["name"]), ("Status", row["display_status"]),
+                    ("Source", f"{row['provider']} / {row['external_id']}"), ("Stable ID", row["id"]),
+                    ("Licence", metadata["licence"])]
             if metadata.get("attribution"):
-                facts.append(metadata["attribution"])
+                rows.append(("Attribution", metadata["attribution"]))
+            vertical = vertical_setting(metadata)
+            if row["surfaces"] and vertical["mode"] != "source":
+                rows.append(("Height reference", dialogs.VERTICAL_MODES[vertical["mode"]]
+                             + (f" ({vertical['offset']:+.2f} m)" if vertical["mode"] == "offset" else "")))
             if row["height"]:
-                facts.append(f"Source height {row['height']:.2f} m · {row['height_source']}")
+                rows.append(("Source height", f"{row['height']:.2f} m · {row['height_source']}"))
             if asset:
-                facts += [asset["mesh_source"], f"{asset['height']:.2f} m · {asset['height_source']}", asset["elevation_source"]]
+                rows += [("Geometry", asset["mesh_source"]),
+                         ("Height", f"{asset['height']:.2f} m · {asset['height_source']}"),
+                         ("Elevation", asset["elevation_source"])]
                 if asset.get("facade_details"):
-                    facts.append("Façade details are procedural estimates.")
+                    rows.append(("Façade", "Procedural estimate"))
             if row["job_error"]:
-                facts.append(row["job_error"])
-            self.inspector_text.setPlainText("\n".join(facts))
+                rows.append(("Last error", row["job_error"]))
         elif self.selected:
-            self.inspector_text.setPlainText(f"{len(self.selected)} buildings selected.")
-        else:
-            self.inspector_text.setPlainText("Select buildings in a viewport or the list.")
-        self.update_actions()
+            rows = [("Selection", f"{len(self.selected)} buildings")]
+        self.properties.clear()
+        if not rows:
+            item = QTreeWidgetItem(["Select buildings in a view or in the list."])
+            item.setForeground(0, QColor(COLORS["faint"]))
+            self.properties.addTopLevelItem(item)
+            item.setFirstColumnSpanned(True)
+            return
+        for key, value in rows:
+            item = QTreeWidgetItem([key, str(value)])
+            item.setForeground(0, QColor(COLORS["muted"]))
+            item.setToolTip(1, str(value))
+            self.properties.addTopLevelItem(item)
 
+    def properties_text(self):
+        return "\n".join(f"{self.properties.topLevelItem(i).text(0)} {self.properties.topLevelItem(i).text(1)}"
+                         for i in range(self.properties.topLevelItemCount()))
+
+    # ------------------------------------------------------------------ jobs
     def current_job(self):
         row = self.queue.currentRow()
         if row >= 0 and self.queue.selectedItems() and (item := self.queue.item(row, 0)):
@@ -652,15 +998,26 @@ class MainWindow(QMainWindow):
             self.queue.clearSelection()
             for i, job in enumerate(jobs):
                 role = JOB_LABELS.get(job["kind"], job["kind"])
+                started = (job["started"] or job["created"] or "")[11:19]
                 values = (role, job["building_name"] or "—", job["state"].title(),
-                          job["error"] or job["progress"], job["device"])
+                          job["error"] or job["progress"], job["device"], started)
                 for j, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setToolTip(value)
                     item.setData(Qt.ItemDataRole.UserRole, job["id"])
+                    if j == 2:
+                        item.setIcon(dot(JOB_STATE_COLORS.get(job["state"], COLORS["faint"])))
+                    if j == 3 and job["error"]:
+                        item.setForeground(QColor(COLORS["danger"]))
                     self.queue.setItem(i, j, item)
                 if current and current["id"] == job["id"]:
                     self.queue.selectRow(i)
+        active = sum(job["state"] in {"queued", "running", "publishing"} for job in jobs)
+        failed = sum(job["state"] in {"failed", "interrupted"} for job in jobs)
+        parts = [f"{active} active" if active else "Idle", f"{len(jobs)} total"]
+        if failed:
+            parts.append(f"{failed} failed")
+        self.queue_summary.setText(" · ".join(parts))
         self.update_actions()
 
     def job_action(self, action):
@@ -674,40 +1031,64 @@ class MainWindow(QMainWindow):
                 self.worker_failures.discard(self.project.path)
                 self.guarded(lambda: self.project.retry(job["id"]))
             case "log":
-                path = self.project.file(f"logs/{job['id']}.log")
-                dialog = QDialog(self)
-                dialog.setWindowTitle("Job log")
-                dialog.resize(780, 480)
-                layout = QVBoxLayout(dialog)
-                output = QPlainTextEdit()
-                output.setReadOnly(True)
-                if path.is_file():
-                    with path.open("rb") as stream:
-                        stream.seek(max(0, path.stat().st_size - 100_000))
-                        output.setPlainText(stream.read().decode(errors="replace"))
-                else:
-                    output.setPlainText("The job has no log yet.")
-                layout.addWidget(output)
-                layout.addWidget(button("Close", dialog.accept))
-                dialog.exec()
+                self.show_log(self.project.file(f"logs/{job['id']}.log"),
+                              JOB_LABELS.get(job["kind"], job["kind"]))
         self.refresh()
+
+    def show_log(self, path, title):
+        dialog, layout = dialogs.form_dialog(self, "Job log", title, str(path))
+        dialog.resize(860, 520)
+        output = QPlainTextEdit()
+        output.setReadOnly(True)
+        output.setLineWrapMode(QPlainTextEdit.LineWrapMode.NoWrap)
+        output.setFont(QFont(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "monospace"]))
+        if path.is_file():
+            with path.open("rb") as stream:
+                stream.seek(max(0, path.stat().st_size - 200_000))
+                output.setPlainText(stream.read().decode(errors="replace"))
+            output.moveCursor(output.textCursor().MoveOperation.End)
+        else:
+            output.setPlainText("The job has no log yet.")
+        layout.addWidget(output, 1)
+        row = QHBoxLayout()
+        row.addStretch()
+        row.addWidget(push_button("Close", dialog.accept))
+        layout.addLayout(row)
+        dialog.exec()
+
+    def open_worker_log(self):
+        if self.project:
+            self.show_log(self.project.file("logs/worker.log"), "Background worker")
 
     def update_actions(self):
         has_project = self.project is not None
-        for control in (self.import_button, self.area_button, self.settings_button, self.export_button):
+        for control in (self.import_button, self.export_button):
             control.setEnabled(has_project)
-        self.generate_button.setEnabled(bool(self.selected))
-        self.stage_button.setEnabled(bool(self.selected))
+        for action in (self.area_action, self.settings_action, self.import_buildings_action,
+                       self.import_elevation_action, self.import_photo_action, self.assemble_action,
+                       self.files_action, self.logs_action):
+            action.setEnabled(has_project)
+        has_terrain = bool(has_project and self.scene and self.scene.terrain_info)
+        self.rebuild_terrain_action.setEnabled(has_terrain)
+        self.heights_action.setEnabled(has_project and any(row["surfaces"] for row in self.buildings.values()))
+        selected = bool(self.selected)
+        self.generate_button.setEnabled(selected)
+        self.generate_action.setEnabled(selected)
+        self.stage_button.setEnabled(selected)
+        for action in self.stage_actions.values():
+            action.setEnabled(selected)
         self.pause_button.setEnabled(has_project)
         self.copy_blend_action.setEnabled(has_project and (self.project.path / "output/city.blend").is_file())
-        self.copy_glb_action.setEnabled(len(self.selected) == 1 and bool(self.buildings[next(iter(self.selected))]["asset_path"]))
+        self.copy_glb_action.setEnabled(len(self.selected) == 1 and bool(
+            self.buildings.get(next(iter(self.selected)), {}).get("asset_path")))
         job = self.current_job()
         self.cancel_button.setEnabled(bool(job and job["state"] in {"queued", "running"}))
         self.retry_button.setEnabled(bool(job and job["state"] in {"failed", "cancelled", "interrupted"}))
         self.log_button.setEnabled(bool(job))
 
+    # ---------------------------------------------------------------- export
     def copy_artifact(self, source, filter_text):
-        name, _ = QFileDialog.getSaveFileName(self, "Copy exported asset", source.name, filter_text)
+        name, _ = QFileDialog.getSaveFileName(self, "Save exported asset", source.name, filter_text)
         if name:
             def copy():
                 destination = Path(name).resolve()
@@ -727,3 +1108,22 @@ class MainWindow(QMainWindow):
     def show_project_files(self):
         if self.project:
             QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.project.path)))
+
+    def about(self):
+        blender = find_blender() or "not found"
+        QMessageBox.about(self, "About TerraBlender", (
+            f"<h3>TerraBlender {__version__}</h3>"
+            "<p>Georeferenced Blender scenes from open building, elevation and imagery data.</p>"
+            f"<p>Blender: {blender}<br>Renderer: {self.source.renderer_name}</p>"
+            "<p>Map data and imagery remain under their providers’ licences. "
+            "See the project’s source records for attribution.</p>"))
+
+
+def worker_python() -> str:
+    """Run the worker with python.exe even when the UI was started with pythonw.exe."""
+    executable = Path(sys.executable)
+    if executable.name.lower() == "pythonw.exe":
+        console = executable.with_name("python.exe")
+        if console.is_file():
+            return str(console)
+    return sys.executable

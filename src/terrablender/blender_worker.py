@@ -164,22 +164,51 @@ def build_asset(request):
     preview(collection.objects, directory / "preview.json")
 
 
+def grid_object(name, path, collection, material):
+    """Create a large terrain mesh from arrays without per-vertex Python loops."""
+    import numpy as np
+
+    with np.load(path, allow_pickle=False) as arrays:
+        vertices, faces, uv = arrays["vertices"], arrays["faces"], arrays["uv"]
+    mesh = bpy.data.meshes.new(name)
+    mesh.vertices.add(len(vertices))
+    mesh.vertices.foreach_set("co", vertices.astype(np.float32).ravel())
+    corners = faces.shape[1]
+    mesh.loops.add(faces.size)
+    mesh.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
+    mesh.polygons.add(len(faces))
+    mesh.polygons.foreach_set("loop_start", np.arange(0, faces.size, corners, dtype=np.int32))
+    mesh.update(calc_edges=True)
+    layer = mesh.uv_layers.new(name="UVMap")
+    layer.data.foreach_set("uv", uv[faces.ravel()].astype(np.float32).ravel())
+    if mesh.validate():
+        raise ValueError(f"Blender corrected invalid terrain geometry for {name}.")
+    mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
+    mesh.materials.append(material)
+    mesh.update()
+    obj = bpy.data.objects.new(name, mesh)
+    collection.objects.link(obj)
+    return obj
+
+
 def build_terrain(request):
     scene = new_scene()
     metadata(scene, request)
     collection = bpy.data.collections.new("Terrain")
     scene.collection.children.link(collection)
-    objects = []
     for index, terrain in enumerate(request["geometry"]["tiles"]):
         material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
-        obj = make_mesh("Terrain" if index == 0 else f"Terrain {index + 1}", terrain, collection, {"terrain": material})
+        name = "Terrain" if index == 0 else f"Terrain {index + 1}"
+        if "mesh" in terrain:
+            obj = grid_object(name, terrain["mesh"], collection, material)
+        else:
+            obj = make_mesh(name, terrain, collection, {"terrain": material})
         obj["terrablender_elevation_source"] = terrain["elevation_source"]
         obj["terrablender_sources"] = json.dumps(terrain["sources"])
-        objects.append(obj)
-    terrain_directory = Path(request["directory"])
+        if terrain.get("spacing"):
+            obj["terrablender_sample_spacing_m"] = list(terrain["spacing"])
     bpy.context.view_layer.update()
-    save(terrain_directory / "terrain.blend")
-    preview(objects, terrain_directory / "preview.json")
+    save(Path(request["directory"]) / "terrain.blend")
 
 
 def assemble(request):

@@ -57,6 +57,7 @@ JOB_LABELS = {
     "fetch_osm": "Download OpenStreetMap buildings",
     "import_raster": "Import raster",
     "generate": "Generate building",
+    "rebuild_terrain": "Rebuild terrain",
     "assemble": "Assemble Blender scene",
 }
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "interrupted"}
@@ -111,6 +112,7 @@ class Project:
             "providers": {"buildings": "OpenStreetMap"},
             "cpu_workers": 2,
             "cuda_devices": [],
+            "terrain_detail": "high",
             "generation": {
                 "estimated_height": 9.0,
                 "allow_estimates": False,

@@ -6,14 +6,15 @@ import json
 import math
 import os
 import re
-import shutil
 import subprocess
 from pathlib import Path
 
 from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
+from .heights import building_shift, shifted
 from .project import Project, write_json
+from .system import NO_WINDOW, find_blender
 from .terrain import elevation_at, load_grid
 
 
@@ -36,9 +37,10 @@ class Blender:
     def run(self, operation: str, **payload):
         path = self.project.file(f"cache/{self.job_id}-{operation}.json")
         write_json(path, {"operation": operation, "reference": reference(self.project), **payload})
-        executable = os.environ.get("TERRABLENDER_BLENDER", "blender")
-        if not shutil.which(executable):
-            raise RuntimeError("Blender 4.3 or later is required. Set TERRABLENDER_BLENDER if it is outside PATH.")
+        executable = find_blender()
+        if not executable:
+            raise RuntimeError("Blender 4.3 or later is required. Install it or set TERRABLENDER_BLENDER "
+                               "to the full path of the Blender executable.")
         resources = self.project.file("cache/blender-user")
         resources.mkdir(exist_ok=True)
         settings = self.project.settings()
@@ -52,7 +54,7 @@ class Blender:
             log.write(f"\nBlender {operation}\n")
             log.flush()
             with subprocess.Popen(args, cwd=self.project.path, env=variables, stdout=log,
-                                  stderr=subprocess.STDOUT) as process:
+                                  stderr=subprocess.STDOUT, creationflags=NO_WINDOW) as process:
                 try:
                     while True:
                         self.check_cancel()
@@ -90,17 +92,20 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
         options = {**defaults, **{key: value for key, value in existing.items() if key in defaults}, **changes}
         footprint = shape(json.loads(building["footprint"]))
         sample = footprint.representative_point()
-        elevation = elevation_at(sample.x, sample.y, load_grid(project))
+        grid = load_grid(project)
+        elevation = elevation_at(sample.x, sample.y, grid)
         mesh_source = "CityGML surfaces" if building["surfaces"] else "Footprint extrusion with a flat roof"
         height = building["height"]
         height_source = building["height_source"]
+        vertical_shift = 0.0
         if building["surfaces"]:
+            vertical_shift, note = building_shift(building, grid)
             elevations = [point[2] for surface in json.loads(building["surfaces"])
                           for ring in surface["rings"] for point in ring]
-            elevation = min(elevations)
-            height = max(elevations) - elevation
+            elevation = min(elevations) + vertical_shift
+            height = max(elevations) - min(elevations)
             height_source = "Imported CityGML surface coordinates"
-            elevation_source = "Imported CityGML surface coordinates"
+            elevation_source = "Imported CityGML surface coordinates" + (f" · {note}" if note else "")
         else:
             elevation_source = "Elevation raster" if elevation is not None else "Project datum plane (no DEM sample)"
             if not height:
@@ -110,7 +115,7 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
                 height_source = "User-authorized estimated height"
         if not height or not math.isfinite(height) or not 0 < height <= 2000:
             raise ValueError("Building height must be greater than zero and at most 2,000 metres.")
-        options.update(base_z=elevation if elevation is not None else 0.0, height=height,
+        options.update(base_z=elevation if elevation is not None else 0.0, height=height, vertical_shift=vertical_shift,
                        height_source=height_source, mesh_source=mesh_source, elevation_source=elevation_source)
     for field in ("wall_color", "roof_color"):
         if not re.fullmatch(r"#[\da-fA-F]{6}", options[field]):
@@ -152,7 +157,8 @@ def build(project: Project, job: dict, blender: Blender) -> dict:
     footprint = shape(json.loads(building["footprint"]))
     geometry = None
     if not reuse:
-        geometry = (measured_surfaces(json.loads(building["surfaces"])) if building["surfaces"]
+        geometry = (measured_surfaces(shifted(json.loads(building["surfaces"]), options.get("vertical_shift", 0.0)))
+                    if building["surfaces"]
                     else extrusion(footprint, options["base_z"], options["height"]))
     details = None
     if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials":

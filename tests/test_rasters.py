@@ -11,7 +11,7 @@ from rasterio.transform import from_origin
 from terrablender.elevation_provider import download_elevation
 from terrablender.project import Project
 from terrablender.region_picker import coverage_frame
-from terrablender.terrain import elevation_at, geographic_bounds, import_raster, make_terrain, source_lists
+from terrablender.terrain import elevation_at, geographic_bounds, import_raster, make_terrain, read_grid, source_lists
 
 
 def raster(path, height, crs, transform):
@@ -41,7 +41,7 @@ def test_separated_rasters_and_manual_placement(tmp_path):
     sources = source_lists({"elevation": first})
     sources["elevation"].append(second)
     terrain = make_terrain(project, destination, sources, second)
-    grid = json.loads((destination / "grid.json").read_text())
+    grid = read_grid(destination)
     project_xy = Transformer.from_crs(4326, settings["crs"], always_xy=True)
 
     def sample(lon, lat):
@@ -73,7 +73,7 @@ def test_nodata_overlap_falls_back_to_first_tile(tmp_path):
         ids.append(import_raster(project, filename, "elevation", "fixture"))
     directory = project.file("assets/terrain")
     make_terrain(project, directory, {"elevation":ids})
-    grid = json.loads((directory / "grid.json").read_text())
+    grid = read_grid(directory)
     w, s, e, n = grid["tiles"][0]["bounds"]
     assert elevation_at(w+(e-w)/4, (s+n)/2, grid) == pytest.approx(20)
     assert elevation_at(w+3*(e-w)/4, (s+n)/2, grid) == pytest.approx(42)

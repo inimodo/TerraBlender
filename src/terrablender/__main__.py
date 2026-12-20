@@ -1,7 +1,9 @@
 """Desktop and background worker entry points."""
 
 import argparse
+import logging
 import sys
+import traceback
 
 
 def main(argv=None):
@@ -18,13 +20,32 @@ def main(argv=None):
         Worker(Project.open(arguments.project)).run_pending()
         return 0
 
-    from PySide6.QtWidgets import QApplication
+    from PySide6.QtWidgets import QApplication, QMessageBox
 
-    from .ui import MainWindow
+    from . import theme
+    from .system import user_log_directory
 
+    log_file = user_log_directory() / "terrablender.log"
+    logging.basicConfig(filename=log_file, level=logging.INFO, encoding="utf-8",
+                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    theme.prepare_process()
     app = QApplication([sys.argv[0]])
     app.setApplicationName("TerraBlender")
     app.setOrganizationName("TerraBlender")
+    theme.apply(app)
+
+    def report(kind, value, trace):
+        # pythonw.exe has no console, so unexpected errors are shown and logged.
+        logging.error("Unhandled error", exc_info=(kind, value, trace))
+        details = "".join(traceback.format_exception(kind, value, trace))
+        box = QMessageBox(QMessageBox.Icon.Critical, "TerraBlender", f"An unexpected error occurred. {value}")
+        box.setInformativeText(f"Details were written to {log_file}.")
+        box.setDetailedText(details)
+        box.exec()
+
+    sys.excepthook = report
+    from .ui import MainWindow
+
     window = MainWindow(arguments.project)
     window.show()
     return app.exec()

@@ -26,7 +26,7 @@ test = ["pytest>=8,<10"]
 terrablender = "terrablender.__main__:main"
 
 [tool.setuptools.package-data]
-terrablender = ["map/*"]
+terrablender = ["map/*", "resources/*", "resources/icons/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

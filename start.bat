@@ -63,6 +63,18 @@ copy /y "pyproject.toml" ".venv\terrablender-pyproject.toml" >nul
 if errorlevel 1 goto :failed
 
 :launch
+call :create_shortcut
+rem Set TERRABLENDER_CONSOLE=1 to keep the console attached for troubleshooting.
+if "%TERRABLENDER_CONSOLE%"=="1" goto :launch_console
+set "TERRA_VENV_PYTHONW=%CD%\.venv\Scripts\pythonw.exe"
+if not exist "%TERRA_VENV_PYTHONW%" goto :launch_console
+echo Starting TerraBlender...
+start "TerraBlender" "%TERRA_VENV_PYTHONW%" -m terrablender %*
+if errorlevel 1 goto :launch_console
+popd
+exit /b 0
+
+:launch_console
 echo Starting TerraBlender...
 "%TERRA_VENV_PYTHON%" -m terrablender %*
 set "TERRA_EXIT_CODE=%errorlevel%"
@@ -72,6 +84,22 @@ if not "%TERRA_EXIT_CODE%"=="0" (
 )
 popd
 exit /b %TERRA_EXIT_CODE%
+
+:create_shortcut
+rem Add a Start menu entry with the TerraBlender icon once. Failures are not fatal.
+set "TERRA_SHORTCUT=%APPDATA%\Microsoft\Windows\Start Menu\Programs\TerraBlender.lnk"
+if exist "%TERRA_SHORTCUT%" exit /b 0
+set "TERRA_ROOT=%CD%"
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command ^
+  "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:TERRA_SHORTCUT);" ^
+  "$s.TargetPath = Join-Path $env:TERRA_ROOT '.venv\Scripts\pythonw.exe';" ^
+  "$s.Arguments = '-m terrablender';" ^
+  "$s.WorkingDirectory = $env:TERRA_ROOT;" ^
+  "$s.IconLocation = Join-Path $env:TERRA_ROOT 'src\terrablender\resources\terrablender.ico';" ^
+  "$s.Description = 'TerraBlender';" ^
+  "$s.Save()" >nul 2>&1
+if exist "%TERRA_SHORTCUT%" echo Added TerraBlender to the Start menu.
+exit /b 0
 
 :invalid_environment
 echo The .venv directory could not be used. Rename it and run start.bat again.

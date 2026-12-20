@@ -284,7 +284,9 @@ def download_osm(project: Project, region: Region, refresh: bool = False) -> Pat
 
 def import_buildings(project: Project, source: Path, *, source_crs: str | None = None,
                      licence: str = "", osm: bool = False, region: Region | None = None,
-                     check_cancel=lambda: None) -> str:
+                     check_cancel=lambda: None, vertical: dict | None = None,
+                     original_name: str | None = None) -> str:
+    """Import buildings. ``original_name`` keeps IDs stable when a retained copy is re-imported."""
     kind = "citygml" if source.suffix.lower() in {".gml", ".xml", ".citygml"} else "imported"
     provider = "OpenStreetMap" if osm else "CityGML" if kind == "citygml" else "GeoJSON"
     retained, digest = store_input(project, source, "osm" if osm else kind)
@@ -297,18 +299,30 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         features, crs, skipped = geojson_features(retained, source_crs)
     if not features:
         raise ValueError("No valid building polygons were found in the selected data.")
+    # Heights keep the file's vertical reference. A compound CRS must not trigger a
+    # hidden geoid conversion; the import's height-reference option handles datums.
+    horizontal = crs.sub_crs_list[0] if crs.is_compound else crs
     if region:
         lon, lat = region.center
     else:
         west, south, east, north = zip(*(feature.geometry.bounds for feature in features))
-        lon, lat = Transformer.from_crs(crs, WGS84, always_xy=True).transform(
+        lon, lat = Transformer.from_crs(horizontal, WGS84, always_xy=True).transform(
             (min(west) + max(east)) / 2, (min(south) + max(north)) / 2, errcheck=True)
     settings = ensure_reference(project, lon, lat)
-    projection = Transformer.from_crs(crs, settings["crs"], always_xy=True)
+    projection = Transformer.from_crs(horizontal, settings["crs"], always_xy=True)
     origin_x, origin_y, origin_z = settings["origin"]
-    namespace = "osm" if osm else f"{provider}/{source.stem}"
-    metadata = {"filename": source.name, "crs": crs.to_string(),
+    filename = original_name or source.name
+    namespace = "osm" if osm else f"{provider}/{Path(filename).stem}"
+    metadata = {"filename": filename, "crs": crs.to_string(),
                 "licence": "ODbL 1.0" if osm else licence.strip() or "Unspecified by the importer"}
+    if kind == "citygml" and not osm:
+        from .heights import vertical_setting
+
+        setting = vertical_setting({"vertical": vertical})
+        if setting["mode"] != "source":
+            metadata["vertical"] = setting
+        if crs.is_compound:
+            metadata["vertical_crs"] = crs.sub_crs_list[-1].name
     if osm:
         metadata.update(attribution=OSM_ATTRIBUTION, endpoint=OVERPASS_ENDPOINT, region=region.values() if region else None)
     rows = []
@@ -327,7 +341,8 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
             for surface in feature.surfaces:
                 rings = []
                 for ring in surface["rings"]:
-                    xs, ys, zs = projection.transform(*zip(*ring), errcheck=True)
+                    xs, ys = projection.transform(*list(zip(*ring))[:2], errcheck=True)
+                    zs = [point[2] for point in ring]
                     rings.append([[x - origin_x, y - origin_y, z - origin_z] for x, y, z in zip(xs, ys, zs)])
                 surfaces.append({"role": surface["role"], "rings": rings})
         rows.append((building_id, feature.external_id, str(name), json.dumps(mapping(local)),

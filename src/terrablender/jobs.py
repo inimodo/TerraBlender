@@ -154,7 +154,8 @@ class Worker:
                     path = download_osm(self.project, bounds, payload.get("refresh", False)) if osm else Path(payload["path"])
                     message = import_buildings(self.project, path, source_crs=payload.get("crs"),
                                                licence=payload.get("licence", ""), osm=osm, region=bounds,
-                                               check_cancel=check_cancel)
+                                               check_cancel=check_cancel, vertical=payload.get("vertical"),
+                                               original_name=payload.get("filename"))
                     self.finish(job_id, "succeeded", message)
                 case "generate":
                     self.job_progress(job_id, "Generating building asset")
@@ -176,11 +177,27 @@ class Worker:
                     sources[payload["kind"]] = [item for item in existing if item != source_id] + [source_id]
                     directory = self.project.file(f"assets/terrain/{job_id}")
                     directory.mkdir(exist_ok=True)
+                    self.job_progress(job_id, "Resampling terrain")
                     geometry = make_terrain(self.project, directory, sources, source_id)
                     check_cancel()
+                    self.job_progress(job_id, "Building Blender terrain")
                     blender.run("terrain", directory=str(directory), geometry=geometry)
                     record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
                     self.publish(job, blender, terrain=record, message="Terrain and scene saved")
+                case "rebuild_terrain":
+                    previous = self.project.state("terrain")
+                    if not previous:
+                        raise ValueError("Import an elevation raster or orthophoto first.")
+                    sources = source_lists(previous["sources"])
+                    directory = self.project.file(f"assets/terrain/{job_id}")
+                    directory.mkdir(exist_ok=True)
+                    self.job_progress(job_id, "Resampling terrain")
+                    geometry = make_terrain(self.project, directory, sources)
+                    check_cancel()
+                    self.job_progress(job_id, "Building Blender terrain")
+                    blender.run("terrain", directory=str(directory), geometry=geometry)
+                    record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
+                    self.publish(job, blender, terrain=record, message="Terrain rebuilt and scene saved")
                 case "assemble":
                     self.publish(job, blender, message="Scene saved")
                 case _:

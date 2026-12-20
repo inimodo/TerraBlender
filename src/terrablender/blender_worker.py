@@ -169,15 +169,17 @@ def build_terrain(request):
     metadata(scene, request)
     collection = bpy.data.collections.new("Terrain")
     scene.collection.children.link(collection)
-    terrain = request["geometry"]
-    material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
-    obj = make_mesh("Terrain", terrain, collection, {"terrain": material})
-    obj["terrablender_elevation_source"] = terrain["elevation_source"]
-    obj["terrablender_sources"] = json.dumps(terrain["sources"])
+    objects = []
+    for index, terrain in enumerate(request["geometry"]["tiles"]):
+        material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
+        obj = make_mesh("Terrain" if index == 0 else f"Terrain {index + 1}", terrain, collection, {"terrain": material})
+        obj["terrablender_elevation_source"] = terrain["elevation_source"]
+        obj["terrablender_sources"] = json.dumps(terrain["sources"])
+        objects.append(obj)
     terrain_directory = Path(request["directory"])
     bpy.context.view_layer.update()
     save(terrain_directory / "terrain.blend")
-    preview([obj], terrain_directory / "preview.json")
+    preview(objects, terrain_directory / "preview.json")
 
 
 def assemble(request):

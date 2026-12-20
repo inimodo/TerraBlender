@@ -53,6 +53,7 @@ PRAGMA user_version = 1;
 
 JOB_LABELS = {
     "import_buildings": "Import buildings",
+    "fetch_elevation": "Download elevation",
     "fetch_osm": "Download OpenStreetMap buildings",
     "import_raster": "Import raster",
     "generate": "Generate building",

@@ -12,11 +12,12 @@ from pathlib import Path
 from filelock import FileLock, Timeout
 
 from . import generation
+from .elevation_provider import download_elevation, ATTRIBUTION
 from .generation import Blender, Cancelled
 from .geo import Region
 from .project import Project, now
 from .providers import download_osm, import_buildings
-from .terrain import import_raster, make_terrain
+from .terrain import import_raster, make_terrain, source_lists
 
 
 def file_digest(path: Path) -> str:
@@ -104,7 +105,8 @@ class Worker:
             source_ids = {row["source_id"] for row in versions.values()}
             if current_terrain:
                 files.append(str(self.project.file(current_terrain["path"]) / "terrain.blend"))
-                source_ids.update(current_terrain["sources"].values())
+                for ids in source_lists(current_terrain["sources"]).values():
+                    source_ids.update(ids)
             with self.project.connect() as connection:
                 sources = {source_id: json.loads(connection.execute(
                     "SELECT metadata FROM sources WHERE id = ?", (source_id,)).fetchone()[0])
@@ -159,17 +161,25 @@ class Worker:
                     asset = generation.build(self.project, job, blender)
                     check_cancel()
                     self.publish(job, blender, asset=asset, message="Building and scene saved")
-                case "import_raster":
+                case "import_raster" | "fetch_elevation":
+                    if job["kind"] == "fetch_elevation":
+                        self.job_progress(job_id, "Downloading elevation tiles")
+                        path, attribution = download_elevation(self.project, payload["bounds"], check_cancel)
+                        payload = {"kind": "elevation", "path": str(path), "attribution": attribution,
+                                   "licence": ATTRIBUTION}
                     self.job_progress(job_id, "Aligning raster to project CRS")
-                    source_id = import_raster(self.project, Path(payload["path"]), payload["kind"], payload.get("licence", ""))
+                    source_id = import_raster(self.project, Path(payload["path"]), payload["kind"], payload.get("licence", ""),
+                                              payload.get("bounds"), payload.get("attribution"))
                     previous = self.project.state("terrain", {"sources": {}})
-                    sources = {**previous["sources"], payload["kind"]: source_id}
+                    sources = source_lists(previous["sources"])
+                    existing = sources.get(payload["kind"], [])
+                    sources[payload["kind"]] = [item for item in existing if item != source_id] + [source_id]
                     directory = self.project.file(f"assets/terrain/{job_id}")
                     directory.mkdir(exist_ok=True)
-                    geometry = make_terrain(self.project, directory, sources)
+                    geometry = make_terrain(self.project, directory, sources, source_id)
                     check_cancel()
                     blender.run("terrain", directory=str(directory), geometry=geometry)
-                    record = {"path": self.project.relative(directory), "sources": sources}
+                    record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
                     self.publish(job, blender, terrain=record, message="Terrain and scene saved")
                 case "assemble":
                     self.publish(job, blender, message="Scene saved")

@@ -1,7 +1,9 @@
 import json
 import time
 
-from PySide6.QtCore import QPointF, Qt
+import pytest
+
+from PySide6.QtCore import QPoint, QPointF, Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -18,7 +20,8 @@ def wait_for(predicate, seconds=8):
     assert predicate()
 
 
-def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch):
+@pytest.mark.parametrize("software_only", [False, True])
+def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch, software_only):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = QApplication.instance() or QApplication([])
     project = Project.create(tmp_path / "project")
@@ -31,11 +34,14 @@ def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch):
     }), encoding="utf-8")
     import_buildings(project, source)
     window = MainWindow(project.path)
+    window.source.software_only = software_only
     window.show()
     wait_for(lambda: window.building_list.count() == 1)
-    wait_for(lambda: bool(window.source.hits))
-    identity, polygon = window.source.hits[-1]
-    click_at = polygon.boundingRect().center().toPoint()
+    window.source.grab()
+    identity = next(iter(window.buildings))
+    vertices = window.source.meshes[0].vertices
+    xs, ys, _ = window.source.projection(vertices.mean(axis=0, keepdims=True))
+    click_at = QPoint(round(xs[0]), round(ys[0]))
     QTest.mouseClick(window.source, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier, click_at)
     assert window.selected == {identity}
     assert window.generate_button.isEnabled()
@@ -51,3 +57,34 @@ def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch):
                                                   picker.software_map.height() / 2)) == (11.0, 48.0)
     window.close()
     app.processEvents()
+
+
+def test_multi_file_raster_import_dialog(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QDialog, QDoubleSpinBox, QFileDialog
+    from terrablender import ui
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "raster-ui")
+    window = MainWindow()
+    window.set_project(project)
+    paths = ["first.tif", "second.tif"]
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: (paths, ""))
+    monkeypatch.setattr(ui, "geographic_bounds", lambda path: [10., 48., 10.1, 48.1])
+    submitted = []
+    monkeypatch.setattr(window, "enqueue", lambda kind, payload: submitted.append(payload))
+
+    def edit(dialog):
+        fields = {dialog.layout().labelForField(spin).text(): spin for spin in dialog.findChildren(QDoubleSpinBox)}
+        assert fields["North"].value() == 48.1
+        assert fields["South"].value() == 48.
+        fields["East"].setValue(10.2 if submitted else 10.15)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", edit)
+    window.import_dialog("import_raster", "elevation")
+    assert [item["path"] for item in submitted] == paths
+    assert [item["bounds"] for item in submitted] == [[10.,48.,10.15,48.1], [10.,48.,10.2,48.1]]
+    window.thread_pool.waitForDone()
+    app.processEvents()
+    window.close()

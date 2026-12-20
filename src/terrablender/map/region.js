@@ -71,3 +71,20 @@ window.terraSetArea = (bounds) => {
     map.fitBounds([[west, south], [east < west ? east + 360 : east, north]], { padding: 38, animate: false });
     showSelection(bounds);
 };
+
+window.terraCoverage = (boxes, frame) => {
+    const features = boxes.map(([w,s,e,n]) => {
+        const right = e < w ? e + 360 : e;
+        return {type: 'Feature', properties: {}, geometry: {type: 'LineString',
+            coordinates: [[w,s], [right,s], [right,n], [w,n], [w,s]]}};
+    });
+    const data = {type: 'FeatureCollection', features};
+    if (map.getSource('coverage')) {
+        map.getSource('coverage').setData(data);
+    } else {
+        map.addSource('coverage', {type: 'geojson', data});
+        map.addLayer({id:'coverage', type:'line', source:'coverage', paint:{'line-color':'#85bfff','line-width':2}});
+    }
+    const [w,s,e,n] = frame;
+    map.fitBounds([[w,s],[e < w ? e+360 : e,n]], {padding:38, animate:false});
+};

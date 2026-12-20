@@ -19,8 +19,29 @@ from .geo import Region
 MAP_DIR = Path(__file__).with_name("map")
 
 
+def coverage_frame(bounds, coverage):
+    regions = [Region(*item["bounds"]) for item in coverage]
+    if bounds:
+        regions.append(Region(*bounds))
+    if not regions:
+        return None
+    intervals = sorted((part.west, part.east) for region in regions for part in region.parts())
+    merged = []
+    for left, right in intervals:
+        if merged and left <= merged[-1][1]:
+            merged[-1][1] = max(right, merged[-1][1])
+        else:
+            merged.append([left, right])
+    gaps = [(b[0] - a[1], a[1], b[0]) for a, b in zip(merged, merged[1:])]
+    gaps.append((merged[0][0]+360-merged[-1][1], merged[-1][1], merged[0][0]))
+    gap, east, west = max(gaps)
+    if gap <= 0:
+        west, east = -179.999999, 179.999999
+    return Region(west, min(r.south for r in regions), east, max(r.north for r in regions))
+
+
 class SoftwareMap(QWidget):
-    def __init__(self, bounds):
+    def __init__(self, bounds, coverage=()):
         super().__init__()
         self.setMinimumHeight(285)
         self.setAccessibleName("Offline area map")
@@ -35,9 +56,18 @@ class SoftwareMap(QWidget):
         self.first = None
         self.pan_at = None
         self.selected = Region(*bounds) if bounds else None
-        if self.selected:
-            self.center = self.selected.center
-            self.span = max(self.selected.width, (self.selected.north - self.selected.south) * 1.8) * 1.35
+        self.coverage = coverage
+        self.fit_on_resize = True
+        self.frame = coverage_frame(bounds, coverage)
+        if self.frame:
+            self.center = self.frame.center
+            self.span = max(self.frame.width, (self.frame.north - self.frame.south) * 1.8) * 1.35
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if self.frame and self.fit_on_resize:
+            aspect = self.width() / max(self.height(), 1)
+            self.span = 1.15 * max(self.frame.width, (self.frame.north - self.frame.south) * aspect)
 
     @property
     def scale(self):
@@ -83,6 +113,15 @@ class SoftwareMap(QWidget):
                     previous = current
                 path.closeSubpath()
             painter.drawPath(path)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        painter.setPen(QPen(QColor("#85bfff"), 2))
+        for item in self.coverage:
+            for part in Region(*item["bounds"]).parts():
+                a = self.point(part.west, part.north)
+                b = self.point(part.east, part.south)
+                if b.x() < a.x():
+                    b.setX(b.x() + 360 * self.scale)
+                painter.drawRect(QRectF(a, b).normalized())
         if self.selected:
             painter.setBrush(QColor(114, 212, 174, 76))
             painter.setPen(QPen(QColor("#72d4ae"), 1.5))
@@ -116,6 +155,7 @@ class SoftwareMap(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.pan_at is not None:
+            self.fit_on_resize = False
             delta = event.position() - self.pan_at
             self.pan_at = event.position()
             self.center = ((self.center[0] - delta.x() / self.scale + 180) % 360 - 180,
@@ -127,6 +167,7 @@ class SoftwareMap(QWidget):
             self.pan_at = None
 
     def wheelEvent(self, event):
+        self.fit_on_resize = False
         self.span = min(360, max(0.00015, self.span * 1.22 ** (-event.angleDelta().y() / 120)))
         self.update()
 
@@ -134,19 +175,23 @@ class SoftwareMap(QWidget):
 class RegionPicker(QDialog):
     maplibre_available: bool | None = None
 
-    def __init__(self, bounds, parent=None):
+    def __init__(self, bounds, parent=None, *, coverage=()):
         super().__init__(parent)
         self.setWindowTitle("Choose project area")
         self.resize(800, 570)
         self.bounds = None
         self.action = None
         self.stack = QStackedWidget(self)
-        self.software_map = SoftwareMap(bounds)
+        self.software_map = SoftwareMap(bounds, coverage)
         self.stack.addWidget(self.software_map)
         self.web = None
         self.map_probe = None
         layout = QVBoxLayout(self)
         layout.addWidget(QLabel("Click two corners, then use the map bounds, or enter coordinates below."))
+        if coverage:
+            summary = QLabel(f"{len(coverage)} raster footprints outlined in blue")
+            summary.setToolTip("\n".join(f"{r['filename']}  {r['bounds']}" for r in coverage))
+            layout.addWidget(summary)
         layout.addWidget(self.stack, 1)
         controls = QHBoxLayout()
         read_map = QPushButton("Use map bounds")
@@ -182,10 +227,13 @@ class RegionPicker(QDialog):
         download = QPushButton("Download OSM buildings")
         download.setToolTip("Queries the public Overpass service for up to 25 km²")
         download.clicked.connect(lambda: self.submit("download"))
+        elevation = QPushButton("Download elevation")
+        elevation.setToolTip("Download Mapzen Terrain Tiles for this area")
+        elevation.clicked.connect(lambda: self.submit("elevation"))
         save = QPushButton("Save area")
         save.setProperty("primary", True)
         save.clicked.connect(lambda: self.submit("save"))
-        for button in (select, download, save):
+        for button in (select, download, elevation, save):
             footer.addWidget(button)
         layout.addLayout(footer)
         if QGuiApplication.platformName() in {"offscreen", "minimal"} or self.maplibre_available is False:
@@ -238,6 +286,10 @@ class RegionPicker(QDialog):
                 if ready and self.isVisible():
                     if bounds:
                         self.web.page().runJavaScript(f"window.terraSetArea({json.dumps(bounds)})")
+                    if self.software_map.coverage:
+                        boxes = [r["bounds"] for r in self.software_map.coverage]
+                        frame = self.software_map.frame.values()
+                        self.web.page().runJavaScript(f"window.terraCoverage({json.dumps(boxes)}, {json.dumps(frame)})")
                     self.stack.setCurrentWidget(self.web)
 
             def check_ready():

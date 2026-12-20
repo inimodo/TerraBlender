@@ -24,6 +24,7 @@ from shapely.ops import unary_union
 from .geo import Region, WGS84, local_geometry
 from .project import JOB_LABELS, Project
 from .region_picker import RegionPicker
+from .terrain import geographic_bounds
 from .viewport import STATUS_COLORS, SceneLoader, Viewport
 
 
@@ -351,11 +352,13 @@ class MainWindow(QMainWindow):
             x, y, _ = settings["origin"]
             to_geo = Transformer.from_crs(settings["crs"], WGS84, always_xy=True)
             bounds = list(to_geo.transform_bounds(west + x, south + y, east + x, north + y))
-        picker = RegionPicker(bounds, self)
+        coverage = self.project.state("terrain", {}).get("coverage", [])
+        picker = RegionPicker(bounds, self, coverage=coverage)
         if picker.exec() == QDialog.DialogCode.Accepted:
-            if picker.action == "download":
+            if picker.action in {"download", "elevation"}:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
-                self.enqueue("fetch_osm", {"bounds": picker.bounds})
+                self.enqueue("fetch_osm" if picker.action == "download" else "fetch_elevation",
+                             {"bounds": picker.bounds})
             elif picker.action == "select" and self.buildings and settings["crs"]:
                 region = Region(*picker.bounds)
                 areas = unary_union([local_geometry(box(*part.values()), WGS84, settings) for part in region.parts()])
@@ -369,9 +372,16 @@ class MainWindow(QMainWindow):
     def import_dialog(self, kind, raster_kind=None):
         filters = ("Buildings (*.geojson *.json *.gml *.xml *.citygml)" if kind == "import_buildings"
                    else "GeoTIFF (*.tif *.tiff)")
-        path, _ = QFileDialog.getOpenFileName(self, "Import source data", "", filters)
-        if not path:
-            return
+        if raster_kind:
+            paths, _ = QFileDialog.getOpenFileNames(self, "Import GeoTIFF files", "", filters)
+        else:
+            path, _ = QFileDialog.getOpenFileName(self, "Import source data", "", filters)
+            paths = [path] if path else []
+        for path in paths:
+            if not self.confirm_import(path, kind, raster_kind):
+                break
+
+    def confirm_import(self, path, kind, raster_kind):
         dialog = QDialog(self)
         dialog.setWindowTitle("Source information")
         form = QFormLayout(dialog)
@@ -383,12 +393,38 @@ class MainWindow(QMainWindow):
         crs.setPlaceholderText("Use the file’s CRS or WGS 84 for GeoJSON")
         if kind == "import_buildings":
             form.addRow("Override source CRS", crs)
+        fields = {}
+        if raster_kind:
+            try:
+                native = geographic_bounds(Path(path))
+            except (OSError, ValueError) as error:
+                QMessageBox.warning(self, "GeoTIFF import", str(error))
+                return
+            form.addRow(label("Confirm or edit the WGS 84 bounds (degrees).", muted=True))
+            for name, value in zip(("West", "South", "East", "North"), native or [0.] * 4):
+                spin = QDoubleSpinBox()
+                limit = 180 if name in {"West", "East"} else 90
+                spin.setDecimals(9)
+                spin.setRange(-limit, limit)
+                spin.setValue(value)
+                fields[name] = spin
+            for name in ("North", "South", "East", "West"):
+                form.addRow(name, fields[name])
         if raster_kind == "elevation":
             form.addRow(label("Use a single-band elevation raster with heights in metres.", muted=True))
         form.addRow(accept_buttons(dialog))
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            self.enqueue(kind, {"path": path, "kind": raster_kind,
-                                "licence": licence.text(), "crs": crs.text().strip() or None})
+        while dialog.exec() == QDialog.DialogCode.Accepted:
+            payload = {"path": path, "kind": raster_kind, "licence": licence.text(), "crs": crs.text().strip() or None}
+            if fields:
+                try:
+                    region = Region(*(fields[key].value() for key in ("West", "South", "East", "North")))
+                except ValueError as error:
+                    QMessageBox.warning(self, "Raster bounds", str(error))
+                    continue
+                payload["bounds"] = region.values()
+            self.enqueue(kind, payload)
+            return True
+        return False
 
     def edit_settings(self):
         if not self.project:
@@ -515,7 +551,9 @@ class MainWindow(QMainWindow):
         if error:
             self.statusBar().showMessage(f"Scene data could not be loaded. {error}")
             return
-        frame = not self.scene or not self.scene.bounds
+        frame = not self.scene or not self.scene.bounds or (scene.bounds and any(
+            scene.bounds[0][i] < self.scene.bounds[0][i] or scene.bounds[1][i] > self.scene.bounds[1][i]
+            for i in (0, 1)))
         self.scene = scene
         self.buildings = {row["id"]: row for row in scene.buildings}
         self.selected.intersection_update(self.buildings)

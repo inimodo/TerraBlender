@@ -142,6 +142,11 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
                        crs="EPSG:32632", transform=from_origin(500050, 5350200, 10, 10)) as target:
         target.write(np.full((16, 16), 230, dtype=np.float32), 1)
     project.enqueue("import_raster", {"path": str(raster), "kind": "elevation"})
+    additional = tmp_path / "second-dem.tif"
+    with rasterio.open(additional, "w", driver="GTiff", width=16, height=16, count=1, dtype="float32",
+                       crs="EPSG:32632", transform=from_origin(500210, 5350200, 10, 10)) as target:
+        target.write(np.full((16, 16), 285, dtype=np.float32), 1)
+    project.enqueue("import_raster", {"path": str(additional), "kind": "elevation"})
     photo = tmp_path / "orthoimage.tif"
     pixels = np.array([48, 96, 144], dtype=np.uint8)[:, None, None] * np.ones((3, 16, 16), dtype=np.uint8)
     with rasterio.open(photo, "w", driver="GTiff", width=16, height=16, count=3, dtype="uint8",
@@ -154,6 +159,10 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
     assert all(row["state"] == "succeeded" for row in project.jobs()), [row["error"] for row in project.jobs()]
     first, second, _ = Project.open(project.path).buildings()
     assert first["active_version"] == jobs[0]
+    from terrablender.viewport import SceneLoader
+    snapshot = SceneLoader().read(Project.open(project.path))
+    assert len([mesh for mesh in snapshot.output if mesh.building_id is None]) == 2
+    assert not snapshot.warnings
     first_path = project.file(first["asset_path"])
     second_path = project.file(second["asset_path"])
     second_hash = file_digest(second_path / "building.blend")
@@ -175,7 +184,7 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
         'import bpy; s=bpy.context.scene; '
         'assert s["terrablender_crs"] == "EPSG:32632"; '
         'assert len([c for c in s.collection.children if c.get("terrablender_id")]) == 2; '
-        'assert "Terrain" in s.objects; '
+        'assert "Terrain" in s.objects and "Terrain 2" in s.objects;  '
         'assert any(i.packed_file for i in bpy.data.images if i.name == "orthophoto.png"); '
         'assert sum(o.get("terrablender_part") == "details" for o in s.objects) == 2'
     )

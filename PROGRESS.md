@@ -21,3 +21,11 @@
 - Added `start.bat` to find or install Python and Blender, install the project's Python dependencies into `.venv`, and launch TerraBlender. Later launches reuse the environment when its dependencies are current. Added Windows line-ending configuration in `.gitattributes` and usage instructions in `README.md`.
 - Verified Windows x64 wheel resolution for Python 3.14 and the Python and Blender package IDs in the official Windows Package Manager manifests. Checked the launcher probes, CLI entry point and installed dependencies in Cloud. All eight application tests passed.
 - A native Windows run remains to be verified, including automatic installation through Windows Package Manager on a fresh machine.
+
+## 2026-12-20 — Faster viewports, raster coverage and elevation downloads
+
+- Replaced per-frame CPU polygon sorting with retained OpenGL mesh buffers, depth testing and visible-surface picking in both viewports. Kept the Qt fallback and added a reproducible viewport benchmark. On Cloud Mesa llvmpipe the 128×128 terrain benchmark took 14.8 ms per frame versus 558.8 ms with the Qt fallback (medians, one viewport).
+- Updated raster import, terrain generation, scene publication, Blender assembly and area selection. Each TIFF has editable WGS 84 bounds and a bounds sidecar. Manual placement creates a geotagged project copy. Additional rasters expand the mosaic with per-source provenance, visible coverage outlines and support for legacy single-raster projects.
+- Continued M4 with a cached Mapzen elevation provider, available through the Area dialog. The Cloud network policy returned HTTP 403 for the public bucket. Tile decoding, georeferencing and cache reuse were tested with a known Terrarium tile fixture.
+- Updated the dependencies, README, roadmap, desktop and Blender integration tests. All 13 tests passed, including multi-file bounds entry, coverage, overlaps, gaps, both viewport paths and reopening a Blender scene with two DEMs and a packed orthophoto. The application wheel built successfully. Windows x64 wheels resolved for the new OpenGL dependency. Performance on a physical Windows GPU remains unmeasured.
+- Next: verify a live terrain download with bucket access and continue M4 with orthophoto and street-imagery providers.

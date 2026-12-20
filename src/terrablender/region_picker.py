@@ -9,7 +9,7 @@ from pathlib import Path
 from PySide6.QtCore import QPointF, QProcess, QRectF, Qt, QTimer, QUrl
 from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
+    QApplication, QCheckBox, QDialog, QDoubleSpinBox, QGridLayout, QHBoxLayout, QLabel, QMenu, QPushButton,
     QStackedWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
@@ -176,13 +176,13 @@ class RegionPicker(QDialog):
     maplibre_available: bool | None = None
 
     DOWNLOADS = {
-        "download": ("OpenStreetMap buildings", "Queries the public Overpass service for up to 25 km²"),
+        "download": ("OpenStreetMap buildings", "Queries the public Overpass service for up to 400 km², in 2 km cells"),
         "elevation": ("Elevation tiles", "Mapzen Terrain Tiles, about 30 m"),
         "orthophoto": ("Orthophoto", "basemap.at aerial imagery, Sentinel-2 cloudless or a custom tile service"),
         "street": ("Street imagery", "Openly licensed Panoramax street-level photographs"),
     }
 
-    def __init__(self, bounds, parent=None, *, coverage=(), intent=None):
+    def __init__(self, bounds, parent=None, *, coverage=(), intent=None, auto_osm=True):
         super().__init__(parent)
         self.setWindowTitle(f"Download {self.DOWNLOADS[intent][0].lower()}" if intent in self.DOWNLOADS
                             else "Choose project area")
@@ -225,6 +225,13 @@ class RegionPicker(QDialog):
         self.error = QLabel()
         self.error.setStyleSheet("color: #f0ad76")
         layout.addWidget(self.error)
+        self.auto_osm = QCheckBox("Download OpenStreetMap buildings when saving the area")
+        self.auto_osm.setObjectName("autoOsm")
+        self.auto_osm.setToolTip("Fetches buildings for the whole project area. Buildings already imported from "
+                                 "CityGML or GeoJSON take precedence over overlapping OpenStreetMap footprints.")
+        self.auto_osm.setChecked(auto_osm)
+        self.auto_osm.setVisible(intent not in self.DOWNLOADS)
+        layout.addWidget(self.auto_osm)
         footer = QHBoxLayout()
         cancel = QPushButton("Cancel")
         cancel.clicked.connect(self.reject)

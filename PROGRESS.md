@@ -137,3 +137,48 @@
   - Multi-view blending.
   - Confirming the CityGML issue with the user's data.
   - Then M6.
+
+## 2026-12-20 — Multi-file building import, project area outline, seamless terrain, automatic OSM
+
+- Feedback addressed:
+  - Import several `.gml` files at once.
+  - Mark the project area in the source (left) view.
+  - Remove the visible overlap of elevation GeoTIFFs.
+  - Download OpenStreetMap buildings automatically for the project area. The download failed with "Choose an area of at most 25 km² per Overpass download".
+- Completed:
+  - **Multi-file building import:**
+    - **Import → Buildings or CityGML** accepts several files.
+    - One dialog lists them and applies its licence, CRS and height reference to each. Each file runs as its own job.
+    - A building with the same ID in another file of a neighbouring CityGML tile is skipped when footprints overlap by 80% or more.
+  - **Project area in the source view:**
+    - The saved WGS 84 area is drawn as a dashed yellow outline draped on the terrain, labelled "Project area". There is a **Layers → Project area** toggle.
+    - **Frame project** includes the area.
+    - Saving the area redraws the views.
+  - **Seamless terrain:**
+    - **Cause:** overlapping rasters were cut into separate strips at every raster edge. Each strip padded its own edges and had its own colour ramp, so the overlaps showed as bands.
+    - **Fix:**
+      - Rasters that overlap or touch now form a cluster sampled on one shared lattice.
+      - The lattice is split into blocks of at most the detail limit. Each block is warped with two extra cells of context.
+      - Edge vertices and normals average the cells either side of the edge, so neighbouring blocks match exactly.
+      - The preview uses one colour ramp for all tiles.
+    - The 1 m detail is unchanged: the limit still applies per source raster.
+  - **OpenStreetMap downloads:**
+    - The limit is now 400 km² (was 25). Larger areas are split into ~2 × 2 km cells, fetched one at a time with a pause, and each cached by query.
+    - Cells Overpass cannot answer (runtime error) are split into quarters.
+    - Busy or unreachable servers are retried with backoff. A failed job keeps the saved cells, so retrying resumes.
+    - Cells are merged with duplicate ways and relations removed, and job progress shows the cell count.
+    - The area dialog's option **Download OpenStreetMap buildings when saving the area** (default on, stored as `auto_osm`) queues the download for the saved project area.
+    - OSM footprints overlapping CityGML or GeoJSON buildings by half or more are skipped. Later measured imports replace overlapping OSM footprints without generated assets or jobs.
+- Files: `terrain.py`, `viewport.py`, `providers.py`, `jobs.py`, `ui.py`, `dialogs.py`, `region_picker.py`, `project.py`, `README.md`; tests `tests/test_osm.py` (new), `tests/test_rasters.py`, `tests/test_desktop.py`, `tests/test_workflow.py`.
+- Tests:
+  - All 40 passed.
+  - **New:** 49 km² cell download, merge, cache and import; splitting a dense cell; the 400 km² limit; OSM/measured deduplication both ways plus a CityGML tile twin; overlapping 1 m DEMs giving one lattice with matching seam heights (< 1 mm) and normals; multi-file dialog payloads, automatic OSM on save, and the outline drawn in the source view.
+  - **Updated:** the Blender workflow test, because two touching DEMs now produce one terrain object.
+  - **Reproduction:** four overlapping 400 m DEM tiles. Before: 10 strips with visible bands. After: one seamless tile; with Preview detail, 4 blocks with seam height differences of 0.015 mm.
+  - **Live:** a 3 × 3 km area of central Vienna downloaded in 4 cells (6,019 buildings, 125 s including retries after Overpass 504s and connection resets).
+- Known issues:
+  - Very large areas take a while: 400 km² is about 100 cells.
+  - Overpass availability varies.
+  - The outline is drawn as an overlay, so hills do not hide it.
+  - The CityGML visibility problem reported earlier still needs the user's file and log.
+- Next: confirm with the user's data on Windows 11, then continue M5 with occluder masking and multi-view blending.

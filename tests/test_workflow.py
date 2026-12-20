@@ -160,7 +160,10 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
     assert first["active_version"] == jobs[0]
     from terrablender.viewport import SceneLoader
     snapshot = SceneLoader().read(Project.open(project.path))
-    assert len([mesh for mesh in snapshot.output if mesh.building_id is None]) == 2
+    # The two DEMs touch, so they form one seamless terrain surface on a shared sample lattice.
+    [terrain_mesh] = [mesh for mesh in snapshot.output if mesh.building_id is None]
+    heights = set(np.round(terrain_mesh.vertices[:, 2] + project.settings()["origin"][2], 1))
+    assert {230.0, 285.0} <= heights and terrain_mesh.texture is not None
     assert not snapshot.warnings
     first_path = project.file(first["asset_path"])
     second_path = project.file(second["asset_path"])
@@ -183,7 +186,7 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
         'import bpy; s=bpy.context.scene; '
         'assert s["terrablender_crs"] == "EPSG:32632"; '
         'assert len([c for c in s.collection.children if c.get("terrablender_id")]) == 2; '
-        'assert "Terrain" in s.objects and "Terrain 2" in s.objects;  '
+        'assert "Terrain" in s.objects and "Terrain 2" not in s.objects;  '
         'assert any(i.packed_file for i in bpy.data.images if i.name == "orthophoto.png"); '
         'assert sum(o.get("terrablender_part") == "details" for o in s.objects) == 2'
     )

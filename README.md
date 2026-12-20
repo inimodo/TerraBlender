@@ -37,7 +37,7 @@ To reopen a specific project, run `terrablender /path/to/project`.
 ## Build a scene
 
 1. Select **New project** and choose an empty folder, or open a project from the start page's recent list or **File → Open recent**.
-2. Select **Import → Buildings or CityGML** and load a GeoJSON polygon dataset or a CityGML file with explicit ground, wall and roof surfaces. Choose the licence and source CRS from the dropdowns, or type any other value. GeoJSON defaults to longitude and latitude in WGS 84. CityGML import expects X/Y/Z coordinate order and keeps the file's heights unchanged. For a compound CRS, only the horizontal part is transformed.
+2. Select **Import → Buildings or CityGML** and load GeoJSON polygon datasets or CityGML files with explicit ground, wall and roof surfaces. You can select several files at once. One dialog sets the licence, CRS and height reference for all of them, and each file is imported as its own job. A building that appears in two neighbouring CityGML tiles, with the same ID and footprint, is imported once. Choose the licence and source CRS from the dropdowns, or type any other value. GeoJSON defaults to longitude and latitude in WGS 84. CityGML import expects X/Y/Z coordinate order and keeps the file's heights unchanged. For a compound CRS, only the horizontal part is transformed.
 3. For CityGML, choose a **Height reference**:
    - **Use heights from the file** keeps the measured heights.
    - **Place each building on the terrain** shifts each building so its ground surface meets the lowest terrain sample under its outline.
@@ -45,8 +45,10 @@ To reopen a specific project, run `terrablender /path/to/project`.
    - **Custom offset** adds a value you enter.
 
    TerraBlender records the choice with the source and the applied shift with every generated building. When measured buildings sit far above or below the terrain, a banner explains the mismatch. **Align heights…** in the banner, or **Data → Align building heights**, re-imports the retained file with another reference. Building IDs stay the same.
-4. Optionally select **Choose area** to set geographic bounds or download OpenStreetMap buildings through Overpass. The map uses bundled Natural Earth land outlines and works offline. Overpass requires internet access to `overpass-api.de` and accepts areas up to 25 km². The project reuses a saved response for the same bounds.
-5. Select **Import → Elevation GeoTIFF** or **Orthophoto GeoTIFF**. You can select several files. Confirm the north, south, east and west bounds for each file in WGS 84 decimal degrees. Keep the prefilled values to preserve the embedded projection. Edited bounds place the image as a north-up geographic rectangle. TerraBlender retains the original, saves the bounds beside the project TIFF and geotags a separate copy for manual placement. New rasters expand the terrain and map coverage. The newest valid samples take priority in overlaps. Buildings keep their existing base elevations until you regenerate them.
+4. Select **Choose area** to set the project area. The map uses bundled Natural Earth land outlines and works offline. The source view draws the saved area as a dashed yellow outline on the terrain; hide it with **Layers → Project area**.
+
+   With **Download OpenStreetMap buildings when saving the area** checked (the default), saving the area downloads its buildings through Overpass. Areas up to 400 km² are fetched in cells of about 2 × 2 km, one request at a time. Busy servers are retried, and each cell is cached, so a repeated or interrupted download only fetches the missing cells. Buildings imported from CityGML or GeoJSON take precedence: OpenStreetMap footprints that overlap them by at least half are skipped. A later CityGML or GeoJSON import replaces the overlapping OpenStreetMap footprints that have not been generated yet.
+5. Select **Import → Elevation GeoTIFF** or **Orthophoto GeoTIFF**. You can select several files. Confirm the north, south, east and west bounds for each file in WGS 84 decimal degrees. Keep the prefilled values to preserve the embedded projection. Edited bounds place the image as a north-up geographic rectangle. TerraBlender retains the original, saves the bounds beside the project TIFF and geotags a separate copy for manual placement. New rasters expand the terrain and map coverage. Rasters that overlap or touch are sampled on one shared grid, so the terrain is one seamless surface without visible seams or overlap strips. The newest valid samples take priority in overlaps. Buildings keep their existing base elevations until you regenerate them.
 6. Select buildings in the source view or in the **Buildings** panel. Ctrl-click adds or removes individual buildings. Search by name, street or ID and filter by status. Choose **Generate**, then pick the stage, height handling, wall and roof materials and façade details from dropdowns. The **Jobs** panel shows progress, failures and the assigned device.
 7. Open `output/city.blend` in Blender or use **Export** to save the scene or the selected building's GLB. The scene keeps separate editable building collections and stores the CRS, origin and source attribution. **Generate → Regenerate** rebuilds geometry, materials or inferred façade details for individual buildings.
 
@@ -61,7 +63,7 @@ Elevation is sampled at the source resolution up to the limit chosen in **Projec
 | High (default) | 2,048 | 8,192 |
 | Full source resolution | 4,096 | 16,384 |
 
-A 1 m elevation model covering up to 2 km per side keeps its 1 m spacing at the default level. Changing the detail rebuilds the terrain from the retained rasters (**Data → Rebuild terrain**). The status bar shows the finest sample spacing and vertex count. Blender receives the same grid as the preview, with smooth shading and the orthophoto as its texture. Missing samples remain gaps.
+The limit applies to each source raster's extent. Overlapping or adjacent rasters share the finest resulting spacing and are split into blocks of at most that many samples, whose edges match exactly. A 1 m elevation model covering up to 2 km per side keeps its 1 m spacing at the default level. Changing the detail rebuilds the terrain from the retained rasters (**Data → Rebuild terrain**). The status bar shows the finest sample spacing and vertex count. Blender receives the same grid as the preview, with smooth shading and the orthophoto as its texture. Missing samples remain gaps.
 
 ### Navigate the 3D views
 
@@ -75,7 +77,7 @@ Terrain uses smooth normals, hillshading from the north-west and the orthophoto 
 
 | Data | Provider | Licence | Limits |
 | --- | --- | --- | --- |
-| Buildings | OpenStreetMap through Overpass (`overpass-api.de`, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks) | ODbL | 25 km² |
+| Buildings | OpenStreetMap through Overpass (`overpass-api.de`, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks) | ODbL | 400 km², in 2 km cells |
 | Elevation | [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), zoom 12 (`elevation-tiles-prod.s3.amazonaws.com`) | Attribution per source | 16 tiles |
 | Orthophoto | [basemap.at](https://basemap.at) Orthofoto, Austria, about 0.3 m (`mapsneu.wien.gv.at`) | CC BY 4.0 | 1,024 tiles, terrain-detail texture limit |
 | Orthophoto | [Sentinel-2 cloudless 2016](https://s2maps.eu) by EOX, worldwide, 10 m (`tiles.maps.eox.at`) | CC BY 4.0 | as above |

@@ -228,11 +228,22 @@ class HeightReference(QWidget):
         return {"mode": "offset", "offset": self.offset.value()}
 
 
-def import_buildings_dialog(parent, path: str):
-    """Return the import payload or None."""
-    citygml = Path(path).suffix.lower() in {".gml", ".xml", ".citygml"}
-    dialog, layout = form_dialog(parent, "Import buildings", Path(path).name,
+def import_buildings_dialog(parent, paths):
+    """Return one import payload per file (the same licence, CRS and height reference), or None."""
+    paths = [paths] if isinstance(paths, str) else list(paths)
+    citygml = any(Path(path).suffix.lower() in {".gml", ".xml", ".citygml"} for path in paths)
+    subtitle = Path(paths[0]).name if len(paths) == 1 else f"{len(paths)} files"
+    dialog, layout = form_dialog(parent, "Import buildings", subtitle,
                                  "CityGML keeps measured walls and roofs. GeoJSON footprints are extruded from heights.")
+    if len(paths) > 1:
+        files = QLabel("\n".join(Path(path).name for path in paths[:12])
+                       + (f"\n… and {len(paths) - 12} more" if len(paths) > 12 else ""))
+        files.setObjectName("importFiles")
+        files.setProperty("role", "muted")
+        files.setToolTip("\n".join(paths))
+        layout.addWidget(files)
+        layout.addWidget(note("The settings below apply to every file. Each file is imported as its own job; "
+                              "buildings keep stable IDs per file.", "faint"))
     form = form_layout()
     licence = LicenceBox()
     crs = CrsBox()
@@ -249,10 +260,13 @@ def import_buildings_dialog(parent, path: str):
     layout.addWidget(dialog_buttons(dialog, "Import"))
     if dialog.exec() != QDialog.DialogCode.Accepted:
         return None
-    payload = {"path": path, "licence": licence.value(), "crs": crs.value()}
-    if height:
-        payload["vertical"] = height.value()
-    return payload
+    payloads = []
+    for path in paths:
+        payload = {"path": path, "licence": licence.value(), "crs": crs.value()}
+        if height and Path(path).suffix.lower() in {".gml", ".xml", ".citygml"}:
+            payload["vertical"] = height.value()
+        payloads.append(payload)
+    return payloads
 
 
 def raster_dialog(parent, path: str, kind: str, native_bounds):

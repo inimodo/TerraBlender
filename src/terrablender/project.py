@@ -265,3 +265,5 @@ class Project:
 
         region = Region(*bounds)
         self.mutate_settings(lambda data: data.update(region=region.values()))
+        with self.connect() as connection:
+            self.touch(connection)  # Views redraw the project area.

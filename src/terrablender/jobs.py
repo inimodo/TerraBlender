@@ -153,7 +153,9 @@ class Worker:
                     self.job_progress(job_id, "Reading building data")
                     osm = job["kind"] == "fetch_osm"
                     bounds = Region(*payload["bounds"]) if osm else None
-                    path = download_osm(self.project, bounds, payload.get("refresh", False)) if osm else Path(payload["path"])
+                    path = download_osm(self.project, bounds, payload.get("refresh", False), check_cancel,
+                                        lambda message: self.job_progress(job_id, message)) if osm \
+                        else Path(payload["path"])
                     message = import_buildings(self.project, path, source_crs=payload.get("crs"),
                                                licence=payload.get("licence", ""), osm=osm, region=bounds,
                                                check_cancel=check_cancel, vertical=payload.get("vertical"),

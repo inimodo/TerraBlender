@@ -1,0 +1,103 @@
+import io
+import json
+import urllib.parse
+
+import pytest
+
+from terrablender import providers
+from terrablender.geo import Region
+from terrablender.project import Project
+from terrablender.providers import download_osm, import_buildings, osm_cells
+
+
+class Response(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def square(identity, lon, lat, size=0.0002):
+    ring = [(lon, lat), (lon + size, lat), (lon + size, lat + size), (lon, lat + size), (lon, lat)]
+    return {"type": "way", "id": identity, "tags": {"building": "yes", "height": "12"},
+            "geometry": [{"lon": x, "lat": y} for x, y in ring]}
+
+
+def overpass(monkeypatch, *, too_large=()):
+    """Serve one building per queried cell plus one that every cell returns."""
+    requests = []
+
+    def respond(request, timeout):
+        query = urllib.parse.parse_qs(request.data.decode())["data"][0]
+        south, west, north, east = map(float, query.split('way["building"](')[1].split(")")[0].split(","))
+        requests.append((west, south, east, north))
+        if any(abs(west - w) < 1e-9 and abs(south - s) < 1e-9 and abs(east - e) < 1e-9 for w, s, e in too_large):
+            return Response(json.dumps({"elements": [], "remark": "runtime error: Query timed out"}).encode())
+        elements = [square(2 + len(requests), (west + east) / 2, (south + north) / 2),
+                    square(1, 16.0, 48.0)]
+        return Response(json.dumps({"elements": elements}).encode())
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    monkeypatch.setattr(providers, "OSM_PAUSE_S", 0)
+    return requests
+
+
+def test_large_area_is_downloaded_in_cached_cells(tmp_path, monkeypatch):
+    project = Project.create(tmp_path / "osm")
+    region = Region(16.30, 48.17, 16.40, 48.23)  # About 49 km², beyond a single Overpass query.
+    cells = osm_cells(region)
+    assert len(cells) == 4 * 4 and all(cell.area_km2() <= 4.5 for cell in cells)
+    requests = overpass(monkeypatch)
+    messages = []
+    merged = download_osm(project, region, progress=messages.append)
+    document = json.loads(merged.read_text())
+    assert len(requests) == 16 and messages[-1].endswith("cell 16 of 16")
+    # The building every cell returned is kept once.
+    assert len(document["elements"]) == 17
+    message = import_buildings(project, merged, osm=True, region=region)
+    assert message.startswith("Imported 17 buildings from OpenStreetMap")
+    # Cells are cached: a second download makes no requests and gives the same merge.
+    assert download_osm(project, region) == merged and len(requests) == 16
+    with pytest.raises(ValueError, match="limited to 400 km²"):
+        download_osm(project, Region(15.0, 47.0, 16.0, 48.0))
+
+
+def test_dense_cell_is_split(tmp_path, monkeypatch):
+    project = Project.create(tmp_path / "dense")
+    region = Region(16.37, 48.20, 16.38, 48.21)
+    requests = overpass(monkeypatch, too_large=[(16.37, 48.20, 16.38)])
+    merged = download_osm(project, region)
+    assert len(requests) == 1 + 4
+    assert len(json.loads(merged.read_text())["elements"]) == 5
+
+
+def test_osm_and_measured_buildings_do_not_duplicate(tmp_path, monkeypatch):
+    project = Project.create(tmp_path / "mixed")
+    measured = tmp_path / "measured.geojson"
+    measured.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+        "type": "Feature", "properties": {"id": "surveyed", "height": 15},
+        "geometry": {"type": "Polygon", "coordinates": [[[16.37001, 48.20001], [16.37019, 48.20001],
+                                                         [16.37019, 48.20019], [16.37001, 48.20019],
+                                                         [16.37001, 48.20001]]]}}]}))
+    document = {"elements": [square(10, 16.37, 48.20), square(11, 16.371, 48.20), square(12, 16.372, 48.20)]}
+    first = tmp_path / "first.json"
+    first.write_text(json.dumps(document))
+    import_buildings(project, measured, licence="fixture")
+    message = import_buildings(project, first, osm=True, region=Region(16.369, 48.199, 16.373, 48.201))
+    assert "Imported 2 buildings" in message and "1 already present" in message
+    assert sorted(row["external_id"] for row in project.buildings()) == ["surveyed", "way/11", "way/12"]
+    # A later measured import replaces the OpenStreetMap footprint it covers.
+    later = tmp_path / "later.geojson"
+    later.write_text(json.dumps({"type": "FeatureCollection", "features": [{
+        "type": "Feature", "properties": {"id": "surveyed-2", "height": 9},
+        "geometry": {"type": "Polygon", "coordinates": [[[16.371, 48.20], [16.3712, 48.20], [16.3712, 48.2002],
+                                                         [16.371, 48.2002], [16.371, 48.20]]]}}]}))
+    message = import_buildings(project, later, licence="fixture")
+    assert "Replaced 1 overlapping OpenStreetMap" in message
+    assert sorted(row["external_id"] for row in project.buildings()) == ["surveyed", "surveyed-2", "way/12"]
+    # The same building in a neighbouring tile file is imported once.
+    neighbour = tmp_path / "neighbour.geojson"
+    neighbour.write_text(measured.read_text())
+    message = import_buildings(project, neighbour, licence="fixture")
+    assert message == "All 1 buildings are already present from other sources."

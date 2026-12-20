@@ -6,6 +6,7 @@ import hashlib
 import json
 import tempfile
 import os
+import warnings
 from pathlib import Path
 
 import numpy as np
@@ -122,25 +123,44 @@ def make_terrain(project: Project, directory: Path, sources: dict, new_source=No
                                  "bounds": meta.get("bounds_wgs84", list(geographic))})
                 source_paths[source_id] = path
                 rasters.append((kind, path, bounds))
-    # Partition by occupied extents. Distant tiles keep their own sampling resolution.
-    edges = sorted({coord for _, _, b in rasters for coord in (b[0], b[2])})
+    # Rasters that overlap or touch form a cluster sampled on one shared lattice, split into blocks of at
+    # most the detail limit. Blocks take their edge heights from the neighbouring samples, so the terrain is
+    # one seamless surface where rasters overlap. Distant clusters keep their own sampling resolution.
     tiles, grids = [], []
-    for west, east in zip(edges, edges[1:]):
-        strip = [(k, p, b) for k, p, b in rasters if b[0] < east and b[2] > west]
-        rows = sorted({coord for _, _, b in strip for coord in (b[1], b[3])})
-        for south, north in zip(rows, rows[1:]):
-            paths, steps = {}, {}
-            for kind, path, bounds in strip:
-                if bounds[1] < north and bounds[3] > south:
-                    paths.setdefault(kind, []).append(path)
-                    steps.setdefault(kind, []).append(min(resolution[path]))
-            if paths:
+    for cluster in raster_clusters(rasters, resolution):
+        west = min(b[0] for _, _, b in cluster)
+        south = min(b[1] for _, _, b in cluster)
+        east = max(b[2] for _, _, b in cluster)
+        north = max(b[3] for _, _, b in cluster)
+        elevation = [(path, b) for kind, path, b in cluster if kind == "elevation"]
+        if elevation:
+            step = min(max(min(resolution[path]), max(b[2] - b[0], b[3] - b[1]) / sample_limit)
+                       for path, b in elevation)
+            columns = max(2, round((east - west) / step))
+            rows = max(2, round((north - south) / step))
+        else:
+            columns = rows = 2
+        dx, dy = (east - west) / columns, (north - south) / rows
+        column_cuts = np.linspace(0, columns, -(-columns // sample_limit) + 1).round().astype(int)
+        row_cuts = np.linspace(0, rows, -(-rows // sample_limit) + 1).round().astype(int)
+        ortho_step = min((min(resolution[path]) for kind, path, _ in cluster if kind == "orthoimage"), default=None)
+        for r0, r1 in zip(row_cuts, row_cuts[1:]):
+            for c0, c1 in zip(column_cuts, column_cuts[1:]):
+                block = (west + c0 * dx, north - r1 * dy, west + c1 * dx, north - r0 * dy)
+                margin = (block[0] - MARGIN * dx, block[1] - MARGIN * dy, block[2] + MARGIN * dx, block[3] + MARGIN * dy)
+                paths = {}
+                for kind, path, b in cluster:
+                    reach = margin if kind == "elevation" else block
+                    if b[0] < reach[2] and b[2] > reach[0] and b[1] < reach[3] and b[3] > reach[1]:
+                        paths.setdefault(kind, []).append(path)
+                if not paths:
+                    continue
                 tile_dir = directory / f"tile-{len(tiles)}"
                 tile_dir.mkdir(exist_ok=True)
-                spacing = {kind: min(values) for kind, values in steps.items()}
+                spacing = {"elevation": (dx, dy), "orthoimage": ortho_step}
                 contributors = set()
-                result = terrain_tile(settings, tile_dir, paths, (west, south, east, north), sources, spacing,
-                                      contributors, (sample_limit, pixel_limit))
+                result = terrain_tile(settings, tile_dir, paths, block, sources, spacing, contributors,
+                                      (sample_limit, pixel_limit), cells=(c1 - c0, r1 - r0) if elevation else None)
                 if result:
                     used.update(contributors)
                     terrain, grid = result
@@ -152,19 +172,67 @@ def make_terrain(project: Project, directory: Path, sources: dict, new_source=No
     return {"tiles": tiles, "coverage": coverage}
 
 
+MARGIN = 2  # Cells sampled around each block so its edges and normals match its neighbours.
+
+
+def raster_clusters(rasters, resolution):
+    """Group rasters whose extents overlap or touch (within two source pixels)."""
+    parent = list(range(len(rasters)))
+
+    def root(index):
+        while parent[index] != index:
+            parent[index] = parent[parent[index]]
+            index = parent[index]
+        return index
+
+    for i, (_, path_a, a) in enumerate(rasters):
+        for j in range(i + 1, len(rasters)):
+            _, path_b, b = rasters[j]
+            tolerance = 2 * max(*resolution[path_a], *resolution[path_b])
+            if a[0] <= b[2] + tolerance and b[0] <= a[2] + tolerance and \
+                    a[1] <= b[3] + tolerance and b[1] <= a[3] + tolerance:
+                parent[root(i)] = root(j)
+    groups = {}
+    for index, raster in enumerate(rasters):
+        groups.setdefault(root(index), []).append(raster)
+    return list(groups.values())
+
+
+def edge_average(values: np.ndarray) -> np.ndarray:
+    """Values on a (h+2, w+2) grid whose outer ring holds the neighbouring cells: the ring becomes the
+    mean of the cells either side of the block edge, so adjacent blocks compute identical edge values."""
+    result = values.copy()
+    with np.errstate(invalid="ignore"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)
+        for axis in (0, 1):
+            for edge, inner in ((0, 1), (-1, -2)):
+                outer_line = np.take(result, edge, axis=axis)
+                inner_line = np.take(result, inner, axis=axis)
+                mean = np.nanmean(np.stack([outer_line, inner_line]), axis=0)
+                index = [slice(None)] * result.ndim
+                index[axis] = edge
+                result[tuple(index)] = mean
+    return result
+
+
 def grid_size(dimensions, spacing, limit):
     return tuple(max(2, min(limit, round(size / max(spacing, 1e-9)))) for size in dimensions)
 
 
-def grid_mesh(elevations: np.ndarray, bounds, origin, *, normals=False):
+def grid_mesh(elevations: np.ndarray, bounds, origin, *, normals=False, context: np.ndarray | None = None):
     """Cell-centred samples, extended to the tile edges, as an indexed quad mesh.
 
     Quads touching a missing sample are omitted, so gaps stay visible instead of
-    being filled with invented heights.
+    being filled with invented heights. ``context`` holds the samples with MARGIN extra cells on each side
+    from the same lattice; edge vertices then average the cells on both sides of the block edge.
     """
     west, south, east, north = bounds
     height, width = elevations.shape
-    samples = np.pad(elevations, 1, mode="edge")
+    if context is None:
+        samples = np.pad(elevations, 1, mode="edge")
+    else:
+        ring = context[MARGIN - 1:context.shape[0] - MARGIN + 1, MARGIN - 1:context.shape[1] - MARGIN + 1]
+        samples = edge_average(ring)
     u = np.clip((np.arange(width + 2) - 0.5) / width, 0.0, 1.0)
     v = np.clip((np.arange(height + 2) - 0.5) / height, 0.0, 1.0)
     uu, vv = np.meshgrid(u, v)
@@ -188,7 +256,19 @@ def grid_mesh(elevations: np.ndarray, bounds, origin, *, normals=False):
     result = (vertices.reshape(-1, 3)[used].astype(np.float32), faces, uv.reshape(-1, 2)[used].astype(np.float32))
     if not normals:
         return result
-    return (*result, grid_normals(vertices, finite).reshape(-1, 3)[used])
+    vertex_normals = grid_normals(vertices, finite)
+    if context is not None:
+        # Normals from central differences on the lattice, averaged across block edges like the heights.
+        dx, dy = (east - west) / width, (north - south) / height
+        with np.errstate(invalid="ignore"):
+            dz_dy, dz_dx = np.gradient(context.astype(np.float64), -dy, dx)
+        cell = np.stack([-dz_dx, -dz_dy, np.ones_like(dz_dx)], axis=-1)
+        cell = cell[MARGIN - 1:cell.shape[0] - MARGIN + 1, MARGIN - 1:cell.shape[1] - MARGIN + 1]
+        averaged = edge_average(cell)
+        good = np.isfinite(averaged).all(axis=-1)
+        averaged[good] /= np.linalg.norm(averaged[good], axis=-1, keepdims=True)
+        vertex_normals[good] = averaged[good].astype(np.float32)
+    return (*result, vertex_normals.reshape(-1, 3)[used])
 
 
 def grid_normals(vertices: np.ndarray, finite: np.ndarray) -> np.ndarray:
@@ -203,25 +283,34 @@ def grid_normals(vertices: np.ndarray, finite: np.ndarray) -> np.ndarray:
     return result.astype(np.float32)
 
 
-def terrain_tile(settings, directory, paths, bounds, sources, spacing, used, limits=(2048, 8192)):
+def terrain_tile(settings, directory, paths, bounds, sources, spacing, used, limits=(2048, 8192), cells=None):
     target_crs = settings["crs"]
     origin_x, origin_y, origin_z = settings["origin"]
     west, south, east, north = bounds
     dimensions = east - west, north - south
     sample_limit, pixel_limit = limits
+    context = None
     if paths.get("elevation"):
-        width, height = grid_size(dimensions, spacing["elevation"], sample_limit)
-        transform = from_bounds(west, south, east, north, width, height)
-        elevations = np.full((height, width), np.nan, dtype=np.float32)
+        if cells:
+            width, height = cells
+        else:
+            step = spacing["elevation"]
+            width, height = grid_size(dimensions, min(step) if isinstance(step, tuple) else step, sample_limit)
+        dx, dy = dimensions[0] / width, dimensions[1] / height
+        transform = from_bounds(west - MARGIN * dx, south - MARGIN * dy, east + MARGIN * dx, north + MARGIN * dy,
+                                width + 2 * MARGIN, height + 2 * MARGIN)
+        context = np.full((height + 2 * MARGIN, width + 2 * MARGIN), np.nan, dtype=np.float32)
+        inside = (slice(MARGIN, MARGIN + height), slice(MARGIN, MARGIN + width))
         for path in paths["elevation"]:
             with rasterio.open(path) as raster:
-                band = warp_band(raster, 1, width, height, transform, target_crs)
+                band = warp_band(raster, 1, width + 2 * MARGIN, height + 2 * MARGIN, transform, target_crs)
                 band = band * raster.scales[0] + raster.offsets[0]
                 valid = np.isfinite(band)
-                if valid.any():
+                if valid[inside].any():
                     used.add(path)
-                    np.copyto(elevations, band, where=valid)
-        elevations -= origin_z
+                np.copyto(context, band, where=valid)
+        context -= origin_z
+        elevations = np.ascontiguousarray(context[inside])
     else:
         # A visual reference plane for imagery without an elevation source.
         elevations = np.zeros((2, 2), dtype=np.float32)
@@ -253,7 +342,8 @@ def terrain_tile(settings, directory, paths, bounds, sources, spacing, used, lim
             Image.fromarray(rgba).save(texture, compress_level=3)
         elif "elevation" not in paths:
             return None
-    vertices, faces, uv, normals = grid_mesh(elevations, bounds, (origin_x, origin_y), normals=True)
+    vertices, faces, uv, normals = grid_mesh(elevations, bounds, (origin_x, origin_y), normals=True,
+                                             context=context)
     if not len(faces):
         return None
     np.save(directory / "elevation.npy", elevations)

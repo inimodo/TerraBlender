@@ -7,6 +7,7 @@ import json
 import math
 import re
 import tempfile
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -16,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from pyproj import CRS, Transformer
-from shapely import normalize
+from shapely import STRtree, normalize
 from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape
 from shapely.ops import polygonize, unary_union
 
@@ -30,7 +31,11 @@ OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
 # Public instances tried in order when the main server is unreachable or overloaded.
 OVERPASS_ENDPOINTS = (OVERPASS_ENDPOINT, "https://overpass.kumi.systems/api/interpreter",
                       "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-OSM_LIMIT_KM2 = 25
+OSM_LIMIT_KM2 = 400
+# Larger areas are split into cells of about this size, each one cached Overpass query.
+OSM_CELL_KM = 2.0
+OSM_PAUSE_S = 1.0
+OSM_ATTEMPTS = 3
 
 
 @dataclass
@@ -250,18 +255,29 @@ def osm_features(document: dict) -> tuple[list[Footprint], int]:
     return results, skipped
 
 
-def download_osm(project: Project, region: Region, refresh: bool = False) -> Path:
-    if region.area_km2() > OSM_LIMIT_KM2:
-        raise ValueError(f"Choose an area of at most {OSM_LIMIT_KM2} km² per Overpass download.")
-    queries = []
+def osm_cells(region: Region) -> list[Region]:
+    """Split a region into cells of at most about OSM_CELL_KM per side."""
+    cells = []
     for part in region.parts():
-        bbox = f"{part.south:.7f},{part.west:.7f},{part.north:.7f},{part.east:.7f}"
-        queries.extend(f'{kind}["building"]({bbox})' for kind in ("way", "relation"))
-    query = "[out:json][timeout:35];(" + ";".join(queries) + ";);out geom;"
-    cache_key = hashlib.sha256(query.encode()).hexdigest()
-    cached = project.file(f"data/osm/{cache_key}.json")
+        middle = math.radians((part.south + part.north) / 2)
+        width_km = part.width * 111.32 * max(math.cos(middle), 0.01)
+        height_km = (part.north - part.south) * 110.57
+        columns, rows = max(1, math.ceil(width_km / OSM_CELL_KM)), max(1, math.ceil(height_km / OSM_CELL_KM))
+        for row in range(rows):
+            for column in range(columns):
+                cells.append(Region(part.west + part.width * column / columns,
+                                    part.south + (part.north - part.south) * row / rows,
+                                    part.west + part.width * (column + 1) / columns,
+                                    part.south + (part.north - part.south) * (row + 1) / rows))
+    return cells
+
+
+def overpass_query(project: Project, region: Region, refresh: bool) -> tuple[Path, dict]:
+    """Run one cached building query; returns the cached file and its document."""
+    query = osm_query(region)
+    cached = overpass_cache(project, region)
     if cached.is_file() and not refresh:
-        return cached
+        return cached, json.loads(cached.read_text(encoding="utf-8"))
     failures = []
     for endpoint in OVERPASS_ENDPOINTS:
         request = urllib.request.Request(
@@ -272,7 +288,7 @@ def download_osm(project: Project, region: Region, refresh: bool = False) -> Pat
             with urllib.request.urlopen(request, timeout=50) as response:
                 payload = response.read(64 * 1024 * 1024 + 1)
             if len(payload) > 64 * 1024 * 1024:
-                raise ValueError("The Overpass response is too large. Select a smaller area.")
+                raise OverpassTooLarge("The Overpass response is too large.")
             try:
                 document = json.loads(payload)
             except ValueError:
@@ -290,6 +306,8 @@ def download_osm(project: Project, region: Region, refresh: bool = False) -> Pat
             raise ValueError("Overpass is rate limiting requests. Wait before retrying or import a local file.")
         raise ValueError("No Overpass server could be reached (" + "; ".join(failures) + "). "
                          "Check network access or import a local file.")
+    if document.get("remark") and "runtime error" in document["remark"]:
+        raise OverpassTooLarge(document["remark"])
     osm_features(document)
     # Keep an immutable copy even when the cached query is refreshed.
     with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as stream:
@@ -297,7 +315,104 @@ def download_osm(project: Project, region: Region, refresh: bool = False) -> Pat
         temporary = Path(stream.name)
     temporary.replace(cached)
     cached.with_suffix(".endpoint").write_text(endpoint, encoding="utf-8")
-    return cached
+    return cached, document
+
+
+class OverpassTooLarge(ValueError):
+    """The server could not answer the query within its time or memory limits."""
+
+
+def download_osm(project: Project, region: Region, refresh: bool = False, check_cancel=lambda: None,
+                 progress=lambda message: None) -> Path:
+    """Download OpenStreetMap buildings for a region of up to OSM_LIMIT_KM2.
+
+    Larger regions are fetched as separately cached cells, one request at a time, and merged."""
+    area = region.area_km2()
+    if area > OSM_LIMIT_KM2:
+        raise ValueError(f"The area is {area:,.0f} km². OpenStreetMap downloads are limited to "
+                         f"{OSM_LIMIT_KM2} km²; choose a smaller project area.")
+    pending = osm_cells(region)
+    if len(pending) == 1:
+        try:
+            return overpass_query(project, region, refresh)[0]
+        except OverpassTooLarge:
+            pending = osm_cells_split(region)
+    elements, endpoints, files, done, total = {}, set(), [], 0, len(pending)
+    while pending:
+        check_cancel()
+        cell = pending.pop(0)
+        progress(f"Downloading OpenStreetMap buildings, cell {done + 1} of {total}")
+        cached = None
+        try:
+            for attempt in range(OSM_ATTEMPTS):
+                fresh = refresh or not overpass_cache(project, cell).is_file()
+                try:
+                    cached, document = overpass_query(project, cell, refresh)
+                    break
+                except ValueError as error:
+                    transient = "rate limiting" in str(error) or "could be reached" in str(error)
+                    if isinstance(error, OverpassTooLarge) or not transient or attempt == OSM_ATTEMPTS - 1:
+                        if done:
+                            raise ValueError(f"{error} {done} of {total} cells were saved; retrying the "
+                                             "download continues from the saved cells.") from error
+                        raise
+                    progress(f"Overpass busy, retrying cell {done + 1} of {total}")
+                    for _ in range(int(OSM_PAUSE_S * 8 * (attempt + 1) * 4)):
+                        check_cancel()
+                        time.sleep(0.25)
+        except OverpassTooLarge:
+            if cell.width < 0.002:
+                raise ValueError("Overpass could not return the buildings of a dense cell. "
+                                 "Import a local extract instead.")
+            parts = osm_cells_split(cell)
+            pending[:0] = parts
+            total += len(parts) - 1
+            continue
+        done += 1
+        files.append(cached.name)
+        recorded = cached.with_suffix(".endpoint")
+        if recorded.is_file():
+            endpoints.add(recorded.read_text(encoding="utf-8").strip())
+        for element in document["elements"]:
+            elements[(element["type"], element["id"])] = element
+        if fresh and pending:
+            time.sleep(OSM_PAUSE_S)  # Be gentle with the shared public servers.
+    key = hashlib.sha256(json.dumps(sorted(files)).encode()).hexdigest()
+    merged = project.file(f"data/osm/merged-{key}.json")
+    if not merged.is_file() or refresh:
+        document = {"version": 0.6, "generator": "TerraBlender merge of Overpass cells",
+                    "cells": len(files), "elements": list(elements.values())}
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=merged.parent, delete=False) as stream:
+            json.dump(document, stream)
+            temporary = Path(stream.name)
+        temporary.replace(merged)
+        merged.with_suffix(".endpoint").write_text(", ".join(sorted(endpoints)) or OVERPASS_ENDPOINT,
+                                                   encoding="utf-8")
+    return merged
+
+
+def osm_cells_split(region: Region) -> list[Region]:
+    """Four quarters of a region."""
+    middle_x = region.west + region.width / 2
+    middle_y = (region.south + region.north) / 2
+    if middle_x > 180:
+        middle_x -= 360
+    return [Region(west, south, east, north)
+            for west, east in ((region.west, middle_x), (middle_x, region.east))
+            for south, north in ((region.south, middle_y), (middle_y, region.north))]
+
+
+def osm_query(region: Region) -> str:
+    queries = []
+    for part in region.parts():
+        bbox = f"{part.south:.7f},{part.west:.7f},{part.north:.7f},{part.east:.7f}"
+        queries.extend(f'{kind}["building"]({bbox})' for kind in ("way", "relation"))
+    query = "[out:json][timeout:35];(" + ";".join(queries) + ";);out geom;"
+    return query
+
+
+def overpass_cache(project: Project, region: Region) -> Path:
+    return project.file(f"data/osm/{hashlib.sha256(osm_query(region).encode()).hexdigest()}.json")
 
 
 def import_buildings(project: Project, source: Path, *, source_crs: str | None = None,
@@ -345,7 +460,7 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         recorded = source.with_suffix(".endpoint")
         endpoint = recorded.read_text(encoding="utf-8").strip() if recorded.is_file() else OVERPASS_ENDPOINT
         metadata.update(attribution=OSM_ATTRIBUTION, endpoint=endpoint, region=region.values() if region else None)
-    rows = []
+    rows, geometries = [], []
     for feature in features:
         check_cancel()
         local = local_geometry(feature.geometry, crs, settings, transformer=projection)
@@ -368,6 +483,40 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         rows.append((building_id, feature.external_id, str(name), json.dumps(mapping(local)),
                      json.dumps(feature.properties, ensure_ascii=False), json.dumps(surfaces) if surfaces else None,
                      height, height_source))
+        geometries.append(local)
+    duplicates, replaced, kept = 0, [], 0
+    if rows:
+        if osm:
+            # Measured or user-supplied buildings take precedence over OpenStreetMap footprints.
+            others = [row for row in project.buildings() if row["provider"] != "OpenStreetMap"]
+            overlap = overlapping(geometries, others)
+            duplicates = len(overlap)
+            rows = [row for index, row in enumerate(rows) if index not in overlap]
+        else:
+            # Neighbouring CityGML tiles often both contain the buildings on their shared border.
+            ids = {row[0] for row in rows}
+            twins = [row for row in project.buildings() if row["provider"] != "OpenStreetMap"
+                     and row["id"] not in ids and json.loads(row["source_metadata"]).get("filename") != filename]
+            by_external = {}
+            for row in twins:
+                by_external.setdefault(row["external_id"], []).append(row)
+            for index, row in enumerate(rows):
+                candidates = by_external.get(row[1])
+                if candidates and overlapping([geometries[index]], candidates, share=0.8):
+                    duplicates += 1
+                    rows[index] = None
+            geometries = [geometry for geometry, row in zip(geometries, rows) if row]
+            rows = [row for row in rows if row]
+            existing = [row for row in project.buildings() if row["provider"] == "OpenStreetMap"]
+            matches = overlapping([shape(json.loads(row["footprint"])) for row in existing],
+                                  [{"footprint": json.dumps(mapping(geometry))} for geometry in geometries])
+            for index in sorted(matches):
+                row = existing[index]
+                # Generated OSM buildings keep their assets; only untouched footprints are replaced.
+                (replaced if not row["active_version"] and not row["job_state"] else []).append(row["id"])
+            kept = len(matches) - len(replaced)
+    if not rows and duplicates:
+        return f"All {duplicates} buildings are already present from other sources."
     if not rows:
         raise ValueError("The selected input contains no usable building footprints.")
     check_cancel()
@@ -382,5 +531,32 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
                 surfaces = excluded.surfaces, height = excluded.height, height_source = excluded.height_source,
                 source_id = excluded.source_id
         """, [(*row, source_id) for row in rows])
+        for building_id in replaced:
+            connection.execute("DELETE FROM buildings WHERE id = ? AND active_version IS NULL AND NOT EXISTS "
+                               "(SELECT 1 FROM jobs WHERE building_id = ?)", (building_id, building_id))
         project.touch(connection)
-    return f"Imported {len(rows)} buildings from {provider}. Skipped {skipped}."
+    message = f"Imported {len(rows)} buildings from {provider}. Skipped {skipped}."
+    if duplicates:
+        message += f" {duplicates} already present from other sources."
+    if replaced:
+        message += f" Replaced {len(replaced)} overlapping OpenStreetMap footprints."
+    if kept:
+        message += f" {kept} overlapping OpenStreetMap buildings with generated assets were kept."
+    return message
+
+
+def overlapping(geometries, rows, share=0.5) -> set[int]:
+    """Indices of geometries that cover at least ``share`` of themselves or of an existing footprint."""
+    if not geometries or not rows:
+        return set()
+    footprints = [shape(json.loads(row["footprint"])) for row in rows]
+    tree = STRtree(footprints)
+    found = set()
+    for index, geometry in enumerate(geometries):
+        for candidate in tree.query(geometry, predicate="intersects"):
+            other = footprints[candidate]
+            common = geometry.intersection(other).area
+            if common >= share * min(geometry.area, other.area):
+                found.add(index)
+                break
+    return found

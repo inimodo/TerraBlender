@@ -20,11 +20,14 @@ from .geometry import approximate_footprint
 from .heights import building_shift, shifted, terrain_mismatch
 from .street_imagery import merge_catalogues, photo_positions
 from .terrain import elevation_at, grid_mesh, read_grid
+from .geo import Region, WGS84
+from pyproj import Transformer
 
 
 VIEW_COLORS = {
     "sky_top": "#1b2430", "sky_bottom": "#10151c", "grid": "#222d3a", "grid_major": "#2d3b4c",
     "text": "#c5d0db", "accent": "#e8a54b", "photo": "#5ec8e5",
+    "area": "#f3c96b",
 }
 STATUS_COLORS = {
     "Pending": "#e06e69",
@@ -176,7 +179,7 @@ class TerrainMesh:
     colors = ()
 
     @classmethod
-    def create(cls, vertices, faces, uv, texture_path=None, coarse=None, normals=None):
+    def create(cls, vertices, faces, uv, texture_path=None, coarse=None, normals=None, height_range=None):
         vertices = np.asarray(vertices, dtype=np.float32)
         faces = np.asarray(faces, dtype=np.int64)
         if faces.shape[1] == 4:
@@ -188,7 +191,10 @@ class TerrainMesh:
             with Image.open(texture_path) as picture:
                 texture = np.asarray(picture.convert("RGBA"))
         heights = vertices[:, 2]
-        low, high = (float(np.percentile(heights, 1)), float(np.percentile(heights, 99))) if len(heights) else (0, 1)
+        if height_range is not None:
+            low, high = height_range
+        else:
+            low, high = (float(np.percentile(heights, 1)), float(np.percentile(heights, 99))) if len(heights) else (0, 1)
         normals = vertex_normals(vertices, triangles) if normals is None else np.asarray(normals, np.float32)
         uv = np.asarray(uv, dtype=np.float32)
         if coarse is None:
@@ -235,12 +241,42 @@ class SceneSnapshot:
     height_mismatch: dict | None = None
     photos: list | None = None
     photo_positions: np.ndarray | None = None
+    area: np.ndarray | None = None
+
+
+def area_outline(bounds, settings, grid, per_edge=48) -> np.ndarray | None:
+    """The project area's WGS 84 rectangle as a closed local polyline draped on the terrain (z NaN off it)."""
+    if not bounds or not settings.get("crs") or not settings.get("origin"):
+        return None
+    region = Region(*bounds)
+    to_local = Transformer.from_crs(WGS84, settings["crs"], always_xy=True)
+    origin_x, origin_y, _ = settings["origin"]
+    loops = []
+    for part in region.parts():
+        t = np.linspace(0, 1, per_edge, endpoint=False)
+        lon = np.concatenate([part.west + t * (part.east - part.west), np.full(per_edge, part.east),
+                              part.east - t * (part.east - part.west), np.full(per_edge, part.west)])
+        lat = np.concatenate([np.full(per_edge, part.south), part.south + t * (part.north - part.south),
+                              np.full(per_edge, part.north), part.north - t * (part.north - part.south)])
+        lon, lat = np.append(lon, lon[0]), np.append(lat, lat[0])
+        x, y = to_local.transform(lon, lat)
+        x, y = np.asarray(x) - origin_x, np.asarray(y) - origin_y
+        z = np.array([np.nan if (height := elevation_at(px, py, grid)) is None else height
+                      for px, py in zip(x, y)])
+        loops.append(np.column_stack([x, y, z]))
+        loops.append(np.full((1, 3), np.nan))  # Break between date-line parts.
+    return np.concatenate(loops)[:-1]
 
 
 
 def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
     meshes = []
     tiles = grid.get("tiles", [grid])
+    # One colour ramp for all tiles, so neighbouring tiles do not show different shading.
+    heights = np.concatenate([tile["array"][::4, ::4].ravel() for tile in tiles if tile.get("array") is not None
+                              and tile.get("has_elevation", True)] or [np.zeros(1)])
+    heights = heights[np.isfinite(heights)]
+    height_range = (float(np.percentile(heights, 1)), float(np.percentile(heights, 99))) if len(heights) else None
     if all("mesh" in tile for tile in tiles):
         for tile in tiles:
             samples = tile["array"]
@@ -250,7 +286,7 @@ def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
                 texture = directory / tile["texture"] if tile.get("texture") else None
                 normals = arrays["normals"] if "normals" in arrays.files else None
                 meshes.append(TerrainMesh.create(arrays["vertices"], arrays["faces"], arrays["uv"], texture,
-                                                 coarse, normals))
+                                                 coarse, normals, height_range))
         return meshes
     # Version 1 terrain stored Blender's preview as JSON.
     entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
@@ -259,7 +295,7 @@ def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
         xyz = np.asarray(data["vertices"], dtype=np.float32)
         uv = np.stack([(xyz[:, 0] - west) / (east - west), (xyz[:, 1] - south) / (north - south)], axis=1)
         texture = directory / (tile.get("texture") or "orthophoto.png")
-        meshes.append(TerrainMesh.create(xyz, data["faces"], uv, texture))
+        meshes.append(TerrainMesh.create(xyz, data["faces"], uv, texture, height_range=height_range))
     return meshes
 
 
@@ -348,15 +384,34 @@ class SceneLoader:
             except Exception as error:
                 logging.warning("Street imagery unavailable: %s", error)
                 warnings.append(f"Street imagery unavailable. {error}")
-        self.cache = {key: value for key, value in self.cache.items() if key in keep}
         bounds = None
         if source:
             minima = np.min([mesh.vertices.min(axis=0) for mesh in source], axis=0)
             maxima = np.max([mesh.vertices.max(axis=0) for mesh in source], axis=0)
             bounds = tuple(map(float, minima)), tuple(map(float, maxima))
+        settings = project.settings()
+        area_key = ("area", json.dumps([settings.get("region"), settings.get("crs"), settings.get("origin")]),
+                    terrain["path"] if terrain else None)
+        keep.add(area_key)
+        try:
+            if area_key not in self.cache:
+                self.cache[area_key] = area_outline(settings.get("region"), settings, grid)
+            area = self.cache[area_key]
+        except Exception as error:
+            logging.warning("Project area outline unavailable: %s", error)
+            area = None
+        self.cache = {key: value for key, value in self.cache.items() if key in keep}
+        if area is not None and len(area):
+            points = area[np.isfinite(area[:, :2]).all(axis=1)]
+            floor = bounds[0][2] if bounds else (float(np.nanmin(points[:, 2])) if np.isfinite(points[:, 2]).any()
+                                                 else 0.0)
+            ceiling = bounds[1][2] if bounds else floor
+            minima = np.minimum(points[:, :2].min(axis=0), bounds[0][:2]) if bounds else points[:, :2].min(axis=0)
+            maxima = np.maximum(points[:, :2].max(axis=0), bounds[1][:2]) if bounds else points[:, :2].max(axis=0)
+            bounds = (float(minima[0]), float(minima[1]), floor), (float(maxima[0]), float(maxima[1]), ceiling)
         footprints = STRtree([shape(json.loads(row["footprint"])) for row in buildings])
         return SceneSnapshot(buildings, source, output, warnings, bounds, footprints, terrain_info, mismatch,
-                             photos, positions)
+                             photos, positions, area)
 
 
 @dataclass
@@ -403,7 +458,8 @@ class Viewport(QWidget):
         self.pan_at = None
         self.renderer = None
         self.software_only = False
-        self.layers = {"terrain": True, "buildings": True, "photos": True}
+        self.layers = {"terrain": True, "buildings": True, "photos": True, "area": True}
+        self.area = None
         self.photos, self.photo_xyz = [], np.zeros((0, 4))
         self.photo_hits = []
         self.setMinimumSize(260, 200)
@@ -421,6 +477,10 @@ class Viewport(QWidget):
     def set_photos(self, photos, positions):
         self.photos = list(photos or [])
         self.photo_xyz = positions if positions is not None else np.zeros((0, 4))
+        self.update()
+
+    def set_area(self, points):
+        self.area = points
         self.update()
 
     def set_layer(self, layer, visible):
@@ -506,8 +566,49 @@ class Viewport(QWidget):
             message = ("Import buildings or elevation data, or choose an area" if self.source
                        else "Generate a building to preview its Blender asset")
             painter.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
+        self.paint_area(painter)
         self.paint_photos(painter)
         self.paint_overlay(painter, spacing)
+
+    def paint_area(self, painter):
+        """The saved project area, draped on the terrain, as a dashed outline."""
+        if not self.source or not self.layers["area"] or self.area is None or not len(self.area):
+            return
+        points = self.area.copy()
+        floor = self.bounds[0][2] if self.bounds else 0.0
+        gap = ~np.isfinite(points[:, 0])
+        points[:, 2] = np.where(np.isfinite(points[:, 2]), points[:, 2], floor) + 0.8
+        xs, ys, depths = self.projection(np.nan_to_num(points))
+        paths, current = [], []
+        for index in range(len(points)):
+            if gap[index] or depths[index] <= 0.5:
+                if len(current) > 1:
+                    paths.append(current)
+                current = []
+                continue
+            current.append(QPointF(xs[index], ys[index]))
+        if len(current) > 1:
+            paths.append(current)
+        if not paths:
+            return
+        halo = QPen(QColor(12, 17, 24, 170), 4.5)
+        line = QPen(QColor(VIEW_COLORS["area"]), 2.0, Qt.PenStyle.DashLine)
+        line.setDashPattern([6, 4])
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+        for pen in (halo, line):
+            painter.setPen(pen)
+            for path in paths:
+                painter.drawPolyline(QPolygonF(path))
+        # Label at the outline's highest point on screen.
+        top = min((point for path in paths for point in path), key=lambda point: point.y())
+        text = "Project area"
+        width = painter.fontMetrics().horizontalAdvance(text) + 12
+        box = QRectF(top.x() - width / 2, top.y() - 24, width, 18)
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(12, 17, 24, 190))
+        painter.drawRoundedRect(box, 4, 4)
+        painter.setPen(QColor(VIEW_COLORS["area"]))
+        painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def paint_photos(self, painter):
         """Camera positions as reported by contributors; heading wedges only where a heading exists."""

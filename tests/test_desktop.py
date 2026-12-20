@@ -286,3 +286,63 @@ def test_street_photos_downloads_and_attribution(tmp_path, monkeypatch):
     window.thread_pool.waitForDone()
     window.close()
     app.processEvents()
+
+
+def test_multi_file_building_import_area_outline_and_automatic_osm(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QCheckBox, QDialog, QFileDialog, QLabel
+    from terrablender import dialogs
+    from terrablender.viewport import SceneLoader
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "multi")
+    window = MainWindow()
+    window.set_project(project)
+    paths = [str(tmp_path / name) for name in ("109082.gml", "109083.gml", "extra.geojson")]
+    monkeypatch.setattr(QFileDialog, "getOpenFileNames", lambda *args: (paths, ""))
+    submitted = []
+    monkeypatch.setattr(window, "enqueue", lambda kind, payload, ids=None: submitted.append((kind, payload)))
+    shown = []
+
+    def accept(dialog):
+        shown.append(dialog)
+        if isinstance(dialog, RegionPicker):
+            checkbox = dialog.findChild(QCheckBox, "autoOsm")
+            assert checkbox.isChecked()
+            for field, value in zip(dialog.fields, (16.37, 48.20, 16.38, 48.21)):
+                field.setValue(value)
+            dialog.submit("save")
+            return QDialog.DialogCode.Accepted
+        dialog.findChild(dialogs.HeightReference).mode.setCurrentIndex(1)
+        return QDialog.DialogCode.Accepted
+
+    monkeypatch.setattr(QDialog, "exec", accept)
+    window.import_dialog("import_buildings")
+    # One dialog for all files; each file becomes its own import job with the shared settings.
+    assert len(shown) == 1 and "3 files" in [label.text() for label in shown[0].findChildren(QLabel)]
+    assert [payload["path"] for _, payload in submitted] == paths
+    assert {payload["vertical"]["mode"] for _, payload in submitted[:2]} == {"terrain"}
+    assert "vertical" not in submitted[2][1]
+
+    # Saving the project area downloads OpenStreetMap buildings for it.
+    submitted.clear()
+    window.choose_area()
+    assert submitted == [("fetch_osm", {"bounds": pytest.approx([16.37, 48.20, 16.38, 48.21])})]
+    assert project.settings()["region"] == pytest.approx([16.37, 48.20, 16.38, 48.21])
+
+    # The source view draws the saved area once a CRS exists.
+    project.mutate_settings(lambda data: data.update(crs="EPSG:32633", origin=[600000.0, 5340000.0, 0.0]))
+    snapshot = SceneLoader().read(project)
+    assert snapshot.area is not None and snapshot.area.shape[1] == 3 and snapshot.bounds is not None
+    width = snapshot.area[:, 0].max() - snapshot.area[:, 0].min()
+    assert 700 < width < 800  # 0.01° of longitude at 48.2° N
+    window.source.set_area(snapshot.area)
+    window.source.frame(snapshot.bounds)
+    window.source.resize(400, 300)
+    image = window.source.grab().toImage()
+    yellow = sum(1 for x in range(0, 400, 2) for y in range(0, 300, 2)
+                 if image.pixelColor(x, y).red() > 200 and image.pixelColor(x, y).blue() < 140)
+    assert yellow > 20
+    window.thread_pool.waitForDone()
+    window.close()
+    app.processEvents()

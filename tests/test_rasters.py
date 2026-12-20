@@ -99,3 +99,42 @@ def test_elevation_download_and_cache(tmp_path, monkeypatch):
     previous = calls.copy()
     assert download_elevation(project, bounds, lambda: None)[0] == path
     assert calls == previous
+
+
+def test_overlapping_rasters_form_one_seamless_surface(tmp_path):
+    """Overlapping DEM tiles share one sample lattice; blocks split by the detail limit meet exactly."""
+    project = Project.create(tmp_path / "seamless")
+    size, overlap = 700, 40
+    ids = []
+    for index in range(2):
+        left = 500000 + index * (size - overlap)
+        columns = left + 0.5 + np.arange(size)
+        surface = 200 + 20 * np.sin(columns / 70.0)[None, :] * np.ones((size, 1))
+        path = tmp_path / f"dem-{index}.tif"
+        with rasterio.open(path, "w", driver="GTiff", width=size, height=size, count=1, dtype="float32",
+                           crs="EPSG:32632", transform=from_origin(left, 5350000, 1, 1)) as dataset:
+            dataset.write(surface.astype(np.float32), 1)
+        ids.append(import_raster(project, path, "elevation", "fixture"))
+    project.mutate_settings(lambda data: data.update(terrain_detail="preview"))  # 512 samples per block side
+    directory = project.file("assets/terrain")
+    make_terrain(project, directory, {"elevation": ids})
+    grid = read_grid(directory)
+    tiles = grid["tiles"]
+    # Each 700 m raster fits 512 samples (1.37 m); the 1,360 m wide union needs two blocks on that lattice.
+    assert len(tiles) == 2
+    assert len({tuple(np.round(tile["spacing"], 6)) for tile in tiles}) == 1
+    edges = {}
+    for tile in tiles:
+        with np.load(directory / tile["mesh"]) as arrays:
+            for vertex, normal in zip(arrays["vertices"], arrays["normals"]):
+                edges.setdefault((round(float(vertex[0]), 3), round(float(vertex[1]), 3)), []).append(
+                    (float(vertex[2]), normal))
+    shared = [items for items in edges.values() if len(items) > 1]
+    assert len(shared) == 512 + 2  # every vertex along the block seam
+    assert max(max(z for z, _ in items) - min(z for z, _ in items) for items in shared) < 1e-3
+    assert max(np.abs(items[0][1] - items[-1][1]).max() for items in shared) < 1e-3
+    # Heights inside the overlap come from the measured surface, not a blend of two meshes.
+    origin_x, origin_y, origin_z = project.settings()["origin"]
+    x = 500000 + size - overlap / 2
+    assert elevation_at(x - origin_x, 5350000 - 350 - origin_y, grid) + origin_z == pytest.approx(
+        200 + 20 * np.sin(x / 70.0), abs=0.05)

@@ -28,6 +28,7 @@ from . import __version__, dialogs, theme
 from .geo import Region, WGS84, local_geometry
 from .heights import vertical_setting
 from .project import JOB_LABELS, Project
+from .providers import OSM_LIMIT_KM2
 from .region_picker import RegionPicker
 from .street_imagery import ATTRIBUTION as STREET_ATTRIBUTION, area_km2
 from .system import background_flags, find_blender
@@ -439,7 +440,7 @@ class MainWindow(QMainWindow):
         layers.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(layers)
         layers_available = (("terrain", "Terrain"), ("buildings", "Buildings")) + (
-            (("photos", "Street photos"),) if view.source else ())
+            (("photos", "Street photos"), ("area", "Project area")) if view.source else ())
         for layer, text in layers_available:
             action = menu.addAction(text)
             action.setCheckable(True)
@@ -656,6 +657,7 @@ class MainWindow(QMainWindow):
         for view in (self.source, self.output):
             view.set_scene([], {}, None)
         self.source.set_photos([], None)
+        self.source.set_area(None)
         self.stack.setCurrentIndex(1)
         self.crs_badge.setText(f"{project.settings()['crs']} · metres" if project.settings()["crs"]
                                else "CRS set on first import")
@@ -691,7 +693,8 @@ class MainWindow(QMainWindow):
             to_geo = Transformer.from_crs(settings["crs"], WGS84, always_xy=True)
             bounds = list(to_geo.transform_bounds(west + x, south + y, east + x, north + y))
         coverage = self.project.state("terrain", {}).get("coverage", [])
-        picker = RegionPicker(bounds, self, coverage=coverage, intent=intent)
+        picker = RegionPicker(bounds, self, coverage=coverage, intent=intent,
+                              auto_osm=settings.get("auto_osm", True))
         if picker.exec() == QDialog.DialogCode.Accepted:
             if picker.action == "orthophoto":
                 choice = dialogs.orthophoto_dialog(self, picker.bounds)
@@ -715,6 +718,18 @@ class MainWindow(QMainWindow):
                 self.selection_changed()
             else:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
+                automatic = picker.auto_osm.isChecked()
+                if automatic != settings.get("auto_osm", True):
+                    self.guarded(lambda: self.project.mutate_settings(lambda data: data.update(auto_osm=automatic)))
+                area = Region(*picker.bounds).area_km2()
+                if automatic and area > OSM_LIMIT_KM2:
+                    QMessageBox.warning(self, "OpenStreetMap buildings",
+                                        f"The project area is {area:,.0f} km². OpenStreetMap buildings are downloaded "
+                                        f"for areas up to {OSM_LIMIT_KM2} km². The area was saved without buildings.")
+                elif automatic:
+                    self.enqueue("fetch_osm", {"bounds": picker.bounds})
+                    self.statusBar().showMessage("Project area saved. Downloading OpenStreetMap buildings.", 6000)
+                    return
                 self.statusBar().showMessage("Project area saved.", 6000)
 
     def import_dialog(self, kind, raster_kind=None):
@@ -723,13 +738,15 @@ class MainWindow(QMainWindow):
         filters = ("Building data (*.gml *.citygml *.xml *.geojson *.json);;CityGML (*.gml *.citygml *.xml);;"
                    "GeoJSON (*.geojson *.json)" if kind == "import_buildings" else "GeoTIFF (*.tif *.tiff)")
         last = self.preferences.value("import/directory", "")
-        if raster_kind:
-            paths, _ = QFileDialog.getOpenFileNames(self, "Import GeoTIFF files", last, filters)
-        else:
-            path, _ = QFileDialog.getOpenFileName(self, "Import building data", last, filters)
-            paths = [path] if path else []
+        title = "Import GeoTIFF files" if raster_kind else "Import building data"
+        paths, _ = QFileDialog.getOpenFileNames(self, title, last, filters)
         if paths:
             self.preferences.setValue("import/directory", str(Path(paths[0]).parent))
+        if paths and not raster_kind:
+            # One dialog for all building files: the licence, CRS and height reference apply to each.
+            for payload in dialogs.import_buildings_dialog(self, paths) or []:
+                self.enqueue(kind, payload)
+            return
         for path in paths:
             if not self.confirm_import(path, kind, raster_kind):
                 break
@@ -743,7 +760,7 @@ class MainWindow(QMainWindow):
                 return False
             payload = dialogs.raster_dialog(self, path, raster_kind, native)
         else:
-            payload = dialogs.import_buildings_dialog(self, path)
+            payload = (dialogs.import_buildings_dialog(self, path) or [None])[0]
         if payload is None:
             return False
         self.enqueue(kind, payload)
@@ -889,6 +906,7 @@ class MainWindow(QMainWindow):
         self.source.set_scene(scene.source, statuses, scene.bounds)
         self.output.set_scene(scene.output, statuses, scene.bounds)
         self.source.set_photos(scene.photos, scene.photo_positions)
+        self.source.set_area(scene.area)
         if frame:
             self.source.frame(scene.bounds)
             self.output.frame(scene.bounds)

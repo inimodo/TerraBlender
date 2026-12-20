@@ -10,3 +10,4 @@
 - Design for two independent CUDA devices with 16 GB VRAM each. Make GPU selection configurable and allow CPU-only operation for supported stages.
 - Validate changes with relevant tests. Handle missing data, interrupted jobs and failures gracefully; do not silently overwrite valid assets.
 - **Update PROGRESS.md after every meaningful work session** with date, completed work, files changed, tests/results, known issues and next steps. Record any plan changes or blockers.
+- Always push directly into remote main. User can overwrite this rulse temporarly.

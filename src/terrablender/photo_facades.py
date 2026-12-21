@@ -161,6 +161,7 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
     face_uv = [None] * len(roles)
     uvs = facade_uvs(geometry, facades)
     materials = {}
+    rectified = {}
     for facade in facades:
         check_cancel()
         candidates = ranking[facade.index]
@@ -181,6 +182,7 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
         if coverage < MIN_TEXTURE_COVERAGE:
             continue
         textures.mkdir(exist_ok=True)
+        rectified[facade.index] = rgba
         path = textures / f"facade-{facade.index}.png"
         Image.fromarray(rgba, "RGBA").save(path, optimize=False, compress_level=4)
         role = f"facade-{facade.index}"
@@ -201,7 +203,8 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
     if not materials:
         report["note"] = "Nearby photographs do not show this building's façades"
         return {"report": report}
-    return {"report": report, "roles": roles, "face_uv": face_uv, "materials": materials}
+    return {"report": report, "roles": roles, "face_uv": face_uv, "materials": materials, "facades": facades,
+            "textures": rectified}
 
 
 def summary(report: dict) -> str:

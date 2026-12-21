@@ -13,6 +13,8 @@ from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
 from .heights import building_shift, shifted
+from .openings import (OPENING_DEFAULTS, apply_openings, detect_openings, opening_settings,
+                       report as opening_report, summary as opening_summary, wall_color)
 from .photo_facades import PHOTO_DEFAULTS, photo_settings, summary as photo_summary, texture_building
 from .project import Project, write_json
 from .system import NO_WINDOW, find_blender
@@ -82,7 +84,7 @@ class Blender:
 def generation_options(project: Project, building: dict, stage: str, changes: dict) -> dict:
     if stage not in {"all", "geometry", "materials", "details", "photos"}:
         raise ValueError("Choose a supported generation stage.")
-    defaults = {"photo_facades": False, **PHOTO_DEFAULTS, **project.settings()["generation"]}
+    defaults = {"photo_facades": False, **PHOTO_DEFAULTS, **OPENING_DEFAULTS, **project.settings()["generation"]}
     defaults.pop("stage", None)
     existing = json.loads(building["asset_settings"]) if building.get("asset_settings") else {}
     if stage in {"materials", "details"}:
@@ -122,6 +124,7 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
         options.update(base_z=elevation if elevation is not None else 0.0, height=height, vertical_shift=vertical_shift,
                        height_source=height_source, mesh_source=mesh_source, elevation_source=elevation_source)
     options.update(photo_settings(options))
+    options.update(opening_settings(options))
     for field in ("wall_color", "roof_color"):
         if not re.fullmatch(r"#[\da-fA-F]{6}", options[field]):
             raise ValueError("Wall and roof colors must use the #RRGGBB format.")
@@ -133,7 +136,8 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
 
 
 def photo_geometry(project, building, data, footprint, options, directory, check_cancel, progress=lambda message: None):
-    """Add photographed façade materials and UVs to the mesh data; record what was used."""
+    """Add photographed façade materials and UVs to the mesh data; record what was used.
+    Returns (data, options, façades, rectified textures by façade index)."""
     result = texture_building(project, building, data, footprint, options, directory, load_grid(project),
                               check_cancel, progress)
     report = result["report"]
@@ -147,6 +151,46 @@ def photo_geometry(project, building, data, footprint, options, directory, check
     }}
     if "materials" in result:
         data = {**data, "roles": result["roles"], "face_uv": result["face_uv"], "materials": result["materials"]}
+    return data, options, result.get("facades", []), result.get("textures", {})
+
+
+PANE_BASES = {"glass": "window", "door": "door"}
+
+
+def opening_geometry(project, data, options, directory, facades, textures, progress=lambda message: None):
+    """Detect windows and doors in the façade textures and cut them into the mesh (LoD3)."""
+    settings = opening_settings(options)
+    if not textures:
+        result = {"method": "", "estimate": True, "settings": settings, "facades_searched": 0, "detected": 0,
+                  "windows": 0, "doors": 0, "facades_with_openings": 0, "openings": [],
+                  "note": "No photographed façades: turn on façade photographs to detect openings"}
+    else:
+        progress(f"Detecting windows and doors on {len(textures)} façade{'s' if len(textures) != 1 else ''}")
+        found = []
+        for facade in facades:
+            if facade.index in textures:
+                found.extend(detect_openings(textures[facade.index], facade, settings["opening_sensitivity"]))
+        progress(f"Cutting {len(found)} openings into the walls")
+        materials = dict(data.get("materials") or {})
+        cut, built = apply_openings(data, facades, found, settings["opening_depth_m"], materials)
+        by_index = {facade.index: facade for facade in facades}
+        for role in set(cut["roles"]):
+            base_role, _, kind = role.rpartition("-")
+            if base_role not in materials:
+                continue
+            if kind in PANE_BASES:
+                materials[role] = {"texture": materials[base_role]["texture"], "base": PANE_BASES[kind]}
+            elif kind in {"reveal", "sill"}:
+                # Reveals and sills take the photographed wall colour of their façade where it is known.
+                index = int(base_role.rsplit("-", 1)[1])
+                color = wall_color(textures[index], by_index[index], built) if index in textures else None
+                materials[role] = {"base": kind, **({"color": color} if color else {})}
+        data = {**data, **cut, "materials": materials}
+        result = opening_report(built, len(found), len(textures), settings)
+    write_json(directory / "openings.json", result)
+    options = {**options, "opening_report": {
+        "summary": opening_summary(result), "windows": result["windows"], "doors": result["doors"],
+        "estimate": True, "method": result["method"], "report": project.relative(directory / "openings.json")}}
     return data, options
 
 
@@ -186,12 +230,19 @@ def build(project: Project, job: dict, blender: Blender, progress=lambda message
     data = geometry.data() if geometry else None
     if data and options.get("photo_facades"):
         progress("Texturing façades from street photographs")
-        data, options = photo_geometry(project, building, data, footprint, options, directory, blender.check_cancel,
-                                       progress)
+        data, options, facades, textures = photo_geometry(project, building, data, footprint, options, directory,
+                                                          blender.check_cancel, progress)
     elif not reuse:
         options.pop("photo_report", None)
+        facades, textures = [], {}
+    if data and options.get("openings") == "photos":
+        data, options = opening_geometry(project, data, options, directory, facades, textures, progress)
+    elif not reuse:
+        options.pop("opening_report", None)
     details = None
-    if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials":
+    has_openings = bool(options.get("opening_report", {}).get("windows") or options.get("opening_report", {}).get("doors"))
+    if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials" \
+            and not has_openings:
         details = facade_panels(footprint, options["base_z"], options["height"]).data()
     progress("Building the Blender asset")
     blender.run("asset", building={"id": building["id"], "name": building["name"], "provenance": provenance},

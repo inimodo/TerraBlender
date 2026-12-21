@@ -7,7 +7,8 @@ from pathlib import Path
 import bpy
 
 
-COLORS = {"ground": "#756c5b", "terrain": "#777d67", "window": "#415766", "door": "#51463d"}
+COLORS = {"ground": "#756c5b", "terrain": "#777d67", "window": "#415766", "door": "#51463d", "frame": "#e7e3db",
+          "door-frame": "#3f342b", "sill": "#cfc8bb"}
 
 
 def linear_color(color):
@@ -136,15 +137,16 @@ def build_asset(request):
     collection["terrablender_id"] = identity
     collection["terrablender_provenance"] = json.dumps(building["provenance"], ensure_ascii=False)
     collection["terrablender_parameters"] = json.dumps(options, ensure_ascii=False)
-    colors = {**COLORS, "wall": options["wall_color"], "roof": options["roof_color"]}
+    colors = {**COLORS, "wall": options["wall_color"], "roof": options["roof_color"], "reveal": options["wall_color"]}
     if stage in {"all", "geometry", "photos"}:
         photo_materials = request["geometry"].get("materials") or {}
         materials = {}
         for role in sorted(set(request["geometry"]["roles"])):
             if role in photo_materials:
                 base = photo_materials[role]["base"]
-                materials[role] = make_material(f"Photo façade {role.split('-')[-1]}", colors[base], base,
-                                                photo_materials[role]["texture"])
+                entry = photo_materials[role]
+                name = role.replace("facade-", "Photo façade ").replace("-", " ")
+                materials[role] = make_material(name, entry.get("color", colors[base]), base, entry.get("texture"))
             else:
                 materials[role] = make_material(role.title(), colors[role], role)
         obj = make_mesh(building["name"], request["geometry"], collection, materials)
@@ -154,11 +156,14 @@ def build_asset(request):
         obj["terrablender_elevation_source"] = options["elevation_source"]
         if options.get("photo_report"):
             obj["terrablender_facade_photos"] = json.dumps(options["photo_report"], ensure_ascii=False)
+        if options.get("opening_report"):
+            # Windows and doors are image-analysis estimates, not measured geometry.
+            obj["terrablender_openings"] = json.dumps(options["opening_report"], ensure_ascii=False)
     elif stage == "materials":
         for obj in collection.objects:
             for material in obj.data.materials:
                 role = material.get("terrablender_role") or material.name.lower().split(".")[0]
-                if role in {"wall", "roof"}:
+                if role in {"wall", "roof", "reveal"}:
                     color = colors[role]
                     material["terra_color"] = color
                     material.diffuse_color = linear_color(color)

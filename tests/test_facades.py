@@ -144,7 +144,8 @@ def test_vertical_vanishing_point_measures_pitch_and_roll():
         assert refinement["accepted"] or pitch < 10
 
 
-def test_photographic_facade_generation(tmp_path):
+@pytest.mark.parametrize("openings", [False, True])
+def test_photographic_facade_generation(tmp_path, openings):
     from pyproj import Transformer
     from shapely.geometry import shape
 
@@ -180,7 +181,8 @@ def test_photographic_facade_generation(tmp_path):
         "projection": "perspective", "pitch": 12.0, "roll": 0.0, "licence": "CC-BY-SA-4.0", "producer": "Tester",
         "image": project.relative(images / "p1-sd.jpg"), "assets": {}}]}))
     project.set_state("street_imagery", {"catalogues": [project.relative(catalogue)]})
-    project.enqueue("generate", {"stage": "photos"}, [row["id"]])
+    project.enqueue("generate", {"stage": "photos", "options": {"openings": "photos" if openings else "none"}},
+                    [row["id"]])
     assert Worker(project).run_pending()
     [job] = project.jobs()
     assert job["state"] == "succeeded", job["error"]
@@ -201,6 +203,22 @@ def test_photographic_facade_generation(tmp_path):
     assert b"image/png" in (directory / "building.glb").read_bytes()
     scene = SceneLoader().read(project)
     assert any(isinstance(mesh, TexturedMesh) for mesh in scene.output)
+    if not openings:
+        assert "opening_report" not in options
+        return
+    # LoD3: windows of the photographed façade are cut into the wall with reveals and textured panes.
+    detected = json.loads((directory / "openings.json").read_text())
+    assert detected["estimate"] and options["opening_report"]["windows"] == detected["windows"] >= 12
+    assert "estimated from photographs" in options["opening_report"]["summary"]
+    for opening in detected["openings"]:
+        # The block's windows are 1.2 m wide and 1.3 m tall on a 3 m grid (see facade_pattern).
+        assert abs(opening["right"] - opening["left"] - 1.2) < 0.25 and abs(opening["top"] - opening["bottom"] - 1.3) < 0.25
+    colors = {color for mesh in preview for color in mesh["colors"]}
+    assert "#e7e3db" in colors                                  # frames
+    assert "#cfc8bb" not in colors   # reveals and sills take the photographed wall colour
+    # Glass panes keep the photograph of the window, on a glass material.
+    assert any(color == "#415766" and name for mesh in preview
+               for color, name in zip(mesh["colors"], mesh.get("textures", [None] * len(mesh["colors"]))))
 
 
 def test_batched_pose_search_matches_single_poses():
@@ -270,3 +288,45 @@ def test_photo_settings_are_validated_and_carried_into_generation(tmp_path):
     [row] = project.buildings()
     options = generation_options(project, project.building(row["id"]), "all", {"photos_per_facade": 2})
     assert options["texel_cm"] == 2.0 and options["photos_per_facade"] == 2 and "stage" not in options
+
+
+def test_openings_cut_into_synthetic_facade():
+    """Detected windows match the drawn grid and are cut as recessed holes without losing wall area."""
+    from terrablender.openings import apply_openings, detect_openings
+
+    footprint = box(0, 0, WIDTH, DEPTH)
+    data = extrusion(footprint, 0.0, HEIGHT).data()
+    facades = extract_facades(data, footprint)
+    south = next(facade for facade in facades if facade.normal @ (0, -1) > 0.99)
+    width, height = texture_size(south)
+    u = south.start + (np.arange(width) + 0.5) / width * south.length
+    z = south.top - (np.arange(height) + 0.5) / height * south.height
+    rgb = facade_pattern(u[None, :], z[:, None]).astype(np.uint8)
+    rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
+
+    found = detect_openings(rgba, south)
+    # Grid windows at least 0.25 m from the façade edges and above the ground floor sill limit.
+    assert len(found) >= 25 and all(opening.kind == "window" for opening in found)
+    for opening in found:
+        assert abs(opening.width - 1.2) < 0.15 and abs(opening.height - 1.3) < 0.15
+        assert abs((opening.left - south.start) % 3.0 - 0.9) < 0.15
+
+    role = f"facade-{south.index}"
+    uvs = facade_uvs(data, facades)
+    roles, face_uv = list(data["roles"]), [None] * len(data["roles"])
+    for face in south.faces:
+        roles[face], face_uv[face] = role, uvs[face]
+    cut, built = apply_openings({**data, "roles": roles, "face_uv": face_uv}, facades, found, 0.2,
+                                {role: {"texture": "south.png", "base": "wall"}})
+    vertices = np.asarray(cut["vertices"])
+
+    def normal(face):
+        points = vertices[face]
+        return sum(np.cross(a, b) for a, b in zip(points, np.roll(points, -1, axis=0))) / 2
+
+    walls = [normal(face) for face, name in zip(cut["faces"], cut["roles"]) if name == role]
+    assert math.isclose(sum(np.linalg.norm(n) for n in walls),
+                        WIDTH * HEIGHT - sum(o.width * o.height for o in built), rel_tol=1e-6)
+    assert all(n[1] < 0 for n in walls)                    # the cut wall still faces outward
+    assert cut["roles"].count(f"{role}-reveal") == 4 * len(built)
+    assert cut["roles"].count(f"{role}-glass") >= len(built)

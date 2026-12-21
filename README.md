@@ -95,14 +95,15 @@ Street imagery keeps each photograph's reported position, heading, capture time,
 Click a building in either 3D view or in the **Buildings** list to open the **Building** panel (**View → Building**). It shows:
 
 - **Input · LoD2:** the building's source geometry. CityGML buildings show their measured surfaces; other buildings show the footprint extruded to the source height.
-- **Output · LoD3 target:** the generated Blender asset with its photographic façade textures. Below the preview, a summary lists what was generated, for example how many façades are textured and from how many photographs.
+- **Output · LoD3:** the generated Blender asset with its photographic façade textures and, when enabled, window and door geometry. Below the preview, a summary lists what was generated, for example how many façades are textured, from how many photographs, and how many windows and doors were cut.
 
 Both previews rotate together: drag to rotate, scroll to zoom, middle-drag to pan and double-click to frame the building.
 
 Below the previews are all generation settings:
 
 - stage, missing heights, wall and roof materials and procedural façade details;
-- the façade photograph settings described in the next section.
+- the façade photograph settings described in the next section;
+- the window and door settings described in **Windows and doors (LoD3)**.
 
 Every change is saved in the project's `project.json` at once, and the next generation, the generation dialog and the next session use it. **Generate building** queues the shown building.
 
@@ -142,6 +143,25 @@ Each building version records in `facade_photos.json` the photographs used, thei
 Projected textures are flat: balconies, statues and anything in front of the wall (people, vehicles, trees) are painted onto the plane. Inaccurate building heights in OpenStreetMap can put roofs or sky into the top of a texture.
 
 The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer with a reduced terrain grid. To measure repaint time on your machine, run `python benchmarks/viewport.py --size 2048` in the project environment. Add `--software` to compare the fallback. Use a lower terrain detail on integrated graphics.
+
+### Windows and doors (LoD3)
+
+With façade photographs turned on, set **Openings** to *Detect in façade photographs* in the Building panel. For each rectified façade texture, TerraBlender:
+
+1. Finds dark rectangles against the local wall brightness, snaps their edges to the strongest image edges and keeps those with plausible window or door sizes. Openings that reach the ground and are door-sized become doors.
+2. Completes rows by matching a found window against the rest of the façade, verified by contrast and row consistency.
+3. Aligns windows to shared rows and columns and removes overlaps.
+4. Cuts each opening into the wall and adds a recessed reveal, a frame, a pane that keeps the photograph (glass or door material) and a window sill. Reveals and sills take the façade's photographed wall colour.
+
+| Setting | Options | Effect |
+|---|---|---|
+| Openings | None, Detect in façade photographs | Turns window and door geometry on. Without photographed façades nothing is cut, and the summary says so. |
+| Sensitivity | Low, Medium, High | Contrast needed for an opening and for a repeated match. Higher finds more and risks false openings. |
+| Reveal | 10, 20, 30, 45 cm | Depth of the recess behind the wall surface. |
+
+Openings are **estimates from image analysis, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast, and marks the result as estimated. The Blender object carries the summary in its `terrablender_openings` property. When openings are cut, procedural façade details are skipped for that building.
+
+Limits: the detector prefers precision over recall. Windows that reflect a bright sky, shop fronts and façades hidden by trees or vehicles are often missed. Balconies are not modelled yet.
 
 ### Large projects
 

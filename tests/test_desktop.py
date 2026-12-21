@@ -382,9 +382,14 @@ def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
     texel = workshop.widgets["texel_cm"]
     texel.setCurrentIndex(texel.findData(2.0))
     workshop.widgets["wall_color"].set_value("#9a5444")
+    openings = workshop.widgets["openings"]
+    openings.setCurrentIndex(openings.findData("photos"))
+    depth = workshop.widgets["opening_depth_m"]
+    depth.setCurrentIndex(depth.findData(0.3))
     workshop.emit_settings()
     saved = Project.open(project.path).settings()["generation"]
     assert saved["stage"] == "photos" and saved["texel_cm"] == 2.0 and saved["wall_color"] == "#9a5444"
+    assert saved["openings"] == "photos" and saved["opening_depth_m"] == 0.3
     workshop.generate_button.click()
     [job] = project.jobs()
     payload = json.loads(job["payload"])
@@ -418,4 +423,5 @@ def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
     assert reopened.workshop.values()["texel_cm"] == 2.0
     assert reopened.workshop.values()["wall_color"] == "#9a5444"
     assert reopened.workshop.values()["stage"] == "photos"
+    assert reopened.workshop.values()["openings"] == "photos" and reopened.workshop.values()["opening_depth_m"] == 0.3
     reopened.close()

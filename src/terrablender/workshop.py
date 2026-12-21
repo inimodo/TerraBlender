@@ -7,11 +7,12 @@ import math
 import numpy as np
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
-    QComboBox, QFrame, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QSplitter,
+    QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QProgressBar, QPushButton, QScrollArea, QSplitter,
     QVBoxLayout, QWidget,
 )
 
 from .dialogs import ROOF_COLORS, STAGES, WALL_COLORS, ColorBox, form_layout, note
+from .openings import OPENING_DEFAULTS, OPENING_MODES
 from .photo_facades import PHOTO_DEFAULTS
 from .theme import COLORS, dot, icon
 from .viewport import STATUS_COLORS, DisplayMesh, Viewport
@@ -21,6 +22,7 @@ ORDERS = {"list": "Next pending in the building list", "nearest": "Nearest pendi
 GENERATION_DEFAULTS = {
     "stage": "all", "estimated_height": 9.0, "allow_estimates": False, "wall_color": "#b0a18c",
     "roof_color": "#66534c", "facade_details": False, "photo_facades": False, **PHOTO_DEFAULTS,
+    **OPENING_DEFAULTS,
 }
 WORKSHOP_DEFAULTS = {"auto_generate": False, "auto_order": "list"}
 
@@ -177,28 +179,30 @@ class BuildingWorkshop(QWidget):
         splitter = QSplitter(Qt.Orientation.Vertical)
         splitter.setChildrenCollapsible(False)
         previews = QWidget()
-        grid = QHBoxLayout(previews)
+        grid = QGridLayout(previews)
         grid.setContentsMargins(0, 0, 0, 0)
-        grid.setSpacing(6)
+        grid.setHorizontalSpacing(6)
+        grid.setVerticalSpacing(3)
         self.input_view = OrbitView("Source geometry of the selected building")
         self.output_view = OrbitView("Not generated yet. Choose settings below and select Generate.")
         self.input_caption = note("", "faint")
         self.output_caption = note("", "faint")
-        for title, view, caption in (("INPUT · LoD2", self.input_view, self.input_caption),
-                                     ("OUTPUT · LoD3 TARGET", self.output_view, self.output_caption)):
-            column = QVBoxLayout()
-            column.setSpacing(3)
+        # Headings, views and captions on shared rows, so both views keep the same size.
+        for column, (title, view, caption) in enumerate((("INPUT · LoD2", self.input_view, self.input_caption),
+                                                         ("OUTPUT · LoD3", self.output_view, self.output_caption))):
             heading = QLabel(title)
             heading.setProperty("role", "section")
-            column.addWidget(heading)
+            grid.addWidget(heading, 0, column)
             frame = QFrame()
             frame.setObjectName("viewPanel")
             inner = QVBoxLayout(frame)
             inner.setContentsMargins(1, 1, 1, 1)
             inner.addWidget(view)
-            column.addWidget(frame, 1)
-            column.addWidget(caption)
-            grid.addLayout(column, 1)
+            grid.addWidget(frame, 1, column)
+            caption.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+            grid.addWidget(caption, 2, column)
+            grid.setColumnStretch(column, 1)
+        grid.setRowStretch(1, 1)
         self.input_view.camera_changed.connect(lambda camera: self.output_view.set_orbit(camera, self.input_view.target))
         self.output_view.camera_changed.connect(lambda camera: self.input_view.set_orbit(camera, self.output_view.target))
         splitter.addWidget(previews)
@@ -259,14 +263,25 @@ class BuildingWorkshop(QWidget):
         self.widgets["blend_photos"] = combo(
             [("Match colours and blend seams", True), ("Best photograph per texel", False)], True)
         form.addRow("Seams", self.widgets["blend_photos"])
-        section("DETAILS")
+        section("WINDOWS AND DOORS · LoD3")
+        self.widgets["openings"] = combo([(text, key) for key, text in OPENING_MODES.items()], g["openings"])
+        form.addRow("Openings", self.widgets["openings"])
+        self.widgets["opening_sensitivity"] = combo(
+            [("Low · only clear windows", "low"), ("Medium", "medium"), ("High · more windows, more mistakes", "high")],
+            g["opening_sensitivity"])
+        form.addRow("Sensitivity", self.widgets["opening_sensitivity"])
+        self.widgets["opening_depth_m"] = combo(
+            [(f"{depth * 100:g} cm deep", depth) for depth in (0.1, 0.2, 0.3, 0.45)], g["opening_depth_m"])
+        form.addRow("Reveal", self.widgets["opening_depth_m"])
+        section("PROCEDURAL DETAILS")
         self.widgets["facade_details"] = combo(
             [("None", False), ("Inferred windows and doors (procedural estimate)", True)], False)
         form.addRow("Façade details", self.widgets["facade_details"])
         self.hint = note("Photographs are ranked per façade by view angle, distance, occlusion and resolution, "
                          "aligned to building edges and projected onto the walls. Uncovered wall areas keep the "
-                         "wall material. Windows and doors are not modelled as geometry; procedural details are "
-                         "marked as estimates.", "faint")
+                         "wall material. Detected windows and doors are cut into photographed walls with reveals, "
+                         "frames, sills and the photographed glass; they are image-analysis estimates. Procedural "
+                         "details are only used where no openings were detected.", "faint")
         form.addRow(self.hint)
         splitter.addWidget(scroll)
         splitter.setStretchFactor(0, 3)
@@ -361,6 +376,8 @@ class BuildingWorkshop(QWidget):
         }
         for key in PHOTO_DEFAULTS:
             visible[key] = photos
+        visible["openings"] = photos
+        visible["opening_sensitivity"] = visible["opening_depth_m"] = photos and values["openings"] != "none"
         for key, widget in self.widgets.items():
             self.form.setRowVisible(widget, visible.get(key, True))
         count = f" ({self.photo_count:,} in the project)" if self.photo_count else " (none downloaded)"

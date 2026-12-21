@@ -977,7 +977,10 @@ class MainWindow(QMainWindow):
         parts = [asset.get("mesh_source", "Generated")]
         report = asset.get("photo_report")
         parts.append(report["summary"] if report else "Wall and roof materials")
-        if asset.get("facade_details"):
+        openings = asset.get("opening_report")
+        if openings:
+            parts.append(openings["summary"])
+        if asset.get("facade_details") and not (openings and (openings["windows"] or openings["doors"])):
             parts.append("procedural windows and doors (estimate)")
         if row.get("display_status") == "Source changed":
             parts.append("source changed since generation")
@@ -1277,6 +1280,8 @@ class MainWindow(QMainWindow):
                     rows.append(("Façade", "Procedural estimate"))
                 if asset.get("photo_report"):
                     rows.append(("Façade photos", asset["photo_report"]["summary"]))
+                if asset.get("opening_report"):
+                    rows.append(("Openings", asset["opening_report"]["summary"]))
             if row["job_error"]:
                 rows.append(("Last error", row["job_error"]))
         elif self.selected:

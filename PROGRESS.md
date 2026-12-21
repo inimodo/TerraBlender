@@ -273,3 +273,17 @@
   - Opening detection for LoD3 geometry (M6).
   - Optionally run auto generate on several buildings in parallel.
 
+
+
+## 2026-12-21 — M6: window and door geometry
+
+- Completed:
+  - **Opening detection (`openings.py`, new):** on each rectified façade texture, dark rectangles are found against the local background (median spread, morphology, connected components), their edges snapped to image edges within a limited reach, and filtered by metric size, aspect, fill, contrast and a minimum sill height. Door-sized openings at the ground become doors. Template matching completes rows (verified by contrast; repeats only on detected rows or ≥3 repeats above 3 m). Rows and columns are regularised and overlaps removed.
+  - **Geometry:** openings are cut from each wall face (shapely difference, retriangulated in the face plane), with reveals, frame ring, a pane that keeps the photograph (`facade-N-glass` / `facade-N-door`) and a five-face sill. Reveals and sills use the façade's median photographed wall colour.
+  - **Provenance:** `openings.json` lists every opening and marks the result `estimate: true` with the method; the Blender object carries `terrablender_openings`; summaries say "(estimated from photographs)". Procedural details are skipped when openings exist.
+  - **Building panel:** new "Windows and doors · LoD3" section (Openings, Sensitivity, Reveal depth), saved like all other settings. Previews use a grid so input and output keep equal size. Properties list the openings.
+- Files: new `openings.py`; changed `photo_facades.py` (returns rectified textures), `generation.py`, `blender_worker.py`, `workshop.py`, `ui.py`, `README.md`, `TASK.md`; tests `tests/test_facades.py`, `tests/test_desktop.py`.
+- Tests: all 49 pass, pyflakes clean. New: synthetic façade (≥25 of 30 windows within 0.15 m, wall area exactly reduced by the openings, outward normals, four reveals per opening); photographic generation with openings (sizes, frames, textured glass); workshop opening settings saved and restored.
+- Manual: Domherrenhof (Vienna e2e project) generated 40 windows on 2 façades; the close render shows recessed windows with frames and sills on the photo texture. On other Vienna façades the detector is precise on plain plaster, partial on a white building and finds nothing on a façade with sky-reflecting glass.
+- Known issues: low recall on reflective or bright glass, shop fronts and occluded façades; a few false positives on glazed walls and chimneys; no balconies; occluders are still painted onto façades.
+- Next: optional GPU segmentation backend (e.g. SAM 2 with a text-prompted detector) for openings, balconies, occluder masking.

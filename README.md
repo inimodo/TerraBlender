@@ -160,6 +160,8 @@ Both then apply the same rules: plausible metric window and door sizes, a minimu
 | Run on | Automatic, CPU only, GPU 0, GPU 1 | AI only. Automatic uses the GPUs chosen in **Project settings**, alternating between them, and the CPU when no CUDA device is available. |
 | Outlines | Refine with SAM 2, Detector boxes only | AI only. Without SAM 2 it is faster, but statues and signs are not filtered out. |
 | Reveal | 10, 20, 30, 45 cm | Depth of the recess behind the wall surface. |
+| Balconies | None, Detect with AI segmentation | Adds balcony slabs and railings. |
+| Projection | 0.3 (railing only), 0.8, 1.2, 1.6, 2 m | How far balconies project from the wall: assumed, not measured. |
 
 **Install the AI models.** Install the optional packages once:
 
@@ -171,7 +173,17 @@ For NVIDIA GPUs, first install PyTorch with CUDA as shown on [pytorch.org](https
 
 Openings are **estimates, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast. For AI segmentation it also names the models, their licences, the device, the number of proposals and why proposals were rejected. The Blender object carries the summary in its `terrablender_openings` property, and the building's properties show the models and device. When openings are cut, procedural façade details are skipped for that building.
 
-Limits: openings are rectangles, so arched and Gothic windows taller than 3.8 m are skipped rather than cut as boxes. Windows at the edge of a photograph, behind trees or vehicles, and shop fronts are often missed. Balconies are not modelled yet.
+**Balconies.** Set **Balconies** to *Detect with AI segmentation* (it needs the AI packages, also when openings use image analysis). The detector then also looks for balconies, in the same pass. For each balcony that is at least 2 m above the ground, fully photographed and of plausible size, TerraBlender builds:
+
+- a slab, 18 cm thick, at the photographed floor height;
+- a railing, as photographed up to 1 m above the slab (a balcony box that also covers the door behind it is cut to that height);
+- railing sides back to the wall.
+
+Balconies on one floor that touch are joined; floors and edges are aligned across the façade. The fronts of slab and railing keep the photograph, so glass, bars and solid parapets look as photographed; sides take colours sampled from the photograph. A window behind a balcony that reaches door height when extended to the slab becomes a balcony door.
+
+A street photograph shows a balcony's width and height but not how far it projects, so the projection comes from the **Projection** setting (0.3 m, railing only, to 2 m; default 1.2 m). `openings.json` lists every balcony with its position, the assumed depth and `"depth_source": "setting (not measured)"`, and the summary says "assumed". Recessed balconies (loggias) are built as projecting balconies.
+
+Limits: openings are rectangles, so arched and Gothic windows taller than 3.8 m are skipped rather than cut as boxes. Windows at the edge of a photograph, behind trees or vehicles, and shop fronts are often missed. 
 
 ### Large projects
 

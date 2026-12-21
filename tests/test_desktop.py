@@ -386,10 +386,15 @@ def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
     openings.setCurrentIndex(openings.findData("photos"))
     depth = workshop.widgets["opening_depth_m"]
     depth.setCurrentIndex(depth.findData(0.3))
+    balconies = workshop.widgets["balconies"]
+    balconies.setCurrentIndex(balconies.findData("ai"))
+    projection = workshop.widgets["balcony_depth_m"]
+    projection.setCurrentIndex(projection.findData(1.6))
     workshop.emit_settings()
     saved = Project.open(project.path).settings()["generation"]
     assert saved["stage"] == "photos" and saved["texel_cm"] == 2.0 and saved["wall_color"] == "#9a5444"
     assert saved["openings"] == "photos" and saved["opening_depth_m"] == 0.3
+    assert saved["balconies"] == "ai" and saved["balcony_depth_m"] == 1.6
     workshop.generate_button.click()
     [job] = project.jobs()
     payload = json.loads(job["payload"])
@@ -424,4 +429,5 @@ def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
     assert reopened.workshop.values()["wall_color"] == "#9a5444"
     assert reopened.workshop.values()["stage"] == "photos"
     assert reopened.workshop.values()["openings"] == "photos" and reopened.workshop.values()["opening_depth_m"] == 0.3
+    assert reopened.workshop.values()["balconies"] == "ai" and reopened.workshop.values()["balcony_depth_m"] == 1.6
     reopened.close()

@@ -23,6 +23,7 @@ import numpy as np
 DETECTOR = {"id": "IDEA-Research/grounding-dino-base", "name": "Grounding DINO (base)", "licence": "Apache-2.0"}
 REFINER = {"id": "facebook/sam2.1-hiera-small", "name": "SAM 2.1 (small)", "licence": "Apache-2.0"}
 PROMPT = "window. door."
+BALCONY_PROMPT = "window. door. balcony."
 DOWNLOAD_GB = 1.1
 TILE_PX = 800                   # the detector's native input size
 TILE_OVERLAP = 0.3
@@ -91,12 +92,26 @@ def box_iou(a, b):
 
 
 def merge(candidates: list[Candidate], iou: float = 0.5) -> list[Candidate]:
-    """Non-maximum suppression across labels and tiles; drop boxes that enclose several others."""
+    """Non-maximum suppression across tiles and across window and door labels; drop window and door
+    boxes that enclose several others. Balconies are merged among themselves only: a balcony box
+    legitimately surrounds the doors and windows behind it."""
+    balconies = [item for item in candidates if item.label == "balcony"]
+    if balconies:
+        others = [item for item in candidates if item.label != "balcony"]
+        return merge(others, iou) + suppress(balconies, iou)
+    kept = suppress(candidates, iou)
+    return group_free(kept)
+
+
+def suppress(candidates: list[Candidate], iou: float) -> list[Candidate]:
     kept = []
     for candidate in sorted(candidates, key=lambda item: -item.score):
         if all(box_iou(candidate.box, other.box) < iou for other in kept):
             kept.append(candidate)
+    return kept
 
+
+def group_free(kept: list[Candidate]) -> list[Candidate]:
     def centre(item):
         return (item.box[0] + item.box[2]) / 2, (item.box[1] + item.box[3]) / 2
 
@@ -149,7 +164,7 @@ class Segmenter:
         import contextlib
         return contextlib.nullcontext()
 
-    def detect(self, rgb: np.ndarray, threshold: float = 0.27, batch: int = 4) -> list[Candidate]:
+    def detect(self, rgb: np.ndarray, threshold: float = 0.27, batch: int = 4, prompt: str = PROMPT) -> list[Candidate]:
         """Window and door boxes in an RGB image, detected per tile at native scale and merged."""
         from PIL import Image
 
@@ -160,7 +175,7 @@ class Segmenter:
             for start in range(0, len(windows), batch):
                 group = windows[start:start + batch]
                 images = [Image.fromarray(np.ascontiguousarray(rgb[y0:y1, x0:x1])) for x0, y0, x1, y1 in group]
-                inputs = self.detector_processor(images=images, text=[PROMPT] * len(images),
+                inputs = self.detector_processor(images=images, text=[prompt] * len(images),
                                                  return_tensors="pt", padding=True).to(self.device)
                 outputs = self.detector(**inputs)
                 results = self.detector_processor.post_process_grounded_object_detection(
@@ -176,15 +191,19 @@ class Segmenter:
                         if (bx0 < margin and x0 > 0) or (by0 < margin and y0 > 0) or \
                                 (bx1 > x1 - x0 - margin and x1 < width) or (by1 > y1 - y0 - margin and y1 < height):
                             continue
-                        kind = "door" if "door" in str(label) else "window"
+                        label = str(label)
+                        kind = "balcony" if "balcon" in label else "door" if "door" in label else "window"
                         found.append(Candidate(kind, (int(round(bx0 + x0)), int(round(by0 + y0)),
                                                       int(round(bx1 + x0)), int(round(by1 + y0))), float(score)))
         return merge(found)
 
     def refine(self, rgb: np.ndarray, candidates: list[Candidate], batch: int = 32) -> list[Candidate]:
         """Tighten each box to the SAM 2 mask of its opening and record how much of the box it fills."""
+        # Balconies are not compact openings: their box (railing and slab) is used as detected.
+        kept = [item for item in candidates if item.label == "balcony"]
+        candidates = [item for item in candidates if item.label != "balcony"]
         if self.refiner is None or not candidates:
-            return candidates
+            return candidates + kept
         from PIL import Image
 
         image = Image.fromarray(np.ascontiguousarray(rgb))
@@ -199,7 +218,7 @@ class Segmenter:
                                                                   inputs["original_sizes"].cpu())[0]
                 for item, mask in zip(group, masks[:, 0].numpy()):
                     refined.append(tighten(item, mask))
-        return refined
+        return refined + kept
 
 
 def tighten(candidate: Candidate, mask: np.ndarray) -> Candidate:
@@ -235,6 +254,6 @@ def segmenter(device: str, cache_dir: Path, refine: bool = True, progress=lambda
         return _SEGMENTERS[key]
 
 
-def model_record(refine: bool, device: str) -> dict:
+def model_record(refine: bool, device: str, prompt: str = PROMPT) -> dict:
     models = [DETECTOR] + ([REFINER] if refine else [])
-    return {"models": [dict(model) for model in models], "device": device, "prompt": PROMPT}
+    return {"models": [dict(model) for model in models], "device": device, "prompt": prompt}

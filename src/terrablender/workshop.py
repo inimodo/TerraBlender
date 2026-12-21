@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 
 from .dialogs import ROOF_COLORS, STAGES, WALL_COLORS, ColorBox, form_layout, note
 from . import segmentation
+from .balconies import BALCONY_DEFAULTS, BALCONY_DEPTHS, BALCONY_MODES
 from .openings import OPENING_DEFAULTS, OPENING_MODES
 from .photo_facades import PHOTO_DEFAULTS
 from .theme import COLORS, dot, icon
@@ -24,6 +25,7 @@ GENERATION_DEFAULTS = {
     "stage": "all", "estimated_height": 9.0, "allow_estimates": False, "wall_color": "#b0a18c",
     "roof_color": "#66534c", "facade_details": False, "photo_facades": False, **PHOTO_DEFAULTS,
     **OPENING_DEFAULTS,
+    **BALCONY_DEFAULTS,
 }
 WORKSHOP_DEFAULTS = {"auto_generate": False, "auto_order": "list"}
 
@@ -285,6 +287,12 @@ class BuildingWorkshop(QWidget):
         self.widgets["opening_depth_m"] = combo(
             [(f"{depth * 100:g} cm deep", depth) for depth in (0.1, 0.2, 0.3, 0.45)], g["opening_depth_m"])
         form.addRow("Reveal", self.widgets["opening_depth_m"])
+        self.widgets["balconies"] = combo([(text, key) for key, text in BALCONY_MODES.items()], g["balconies"])
+        form.addRow("Balconies", self.widgets["balconies"])
+        self.widgets["balcony_depth_m"] = combo(
+            [(f"{depth:g} m deep" + (" · railing only" if depth < 0.5 else ""), depth) for depth in BALCONY_DEPTHS],
+            g["balcony_depth_m"])
+        form.addRow("Projection", self.widgets["balcony_depth_m"])
         section("PROCEDURAL DETAILS")
         self.widgets["facade_details"] = combo(
             [("None", False), ("Inferred windows and doors (procedural estimate)", True)], False)
@@ -294,7 +302,8 @@ class BuildingWorkshop(QWidget):
                          "wall material. Detected windows and doors are cut into photographed walls with reveals, "
                          "frames, sills and the photographed glass; they are estimates. AI segmentation (Grounding DINO and "
                          "SAM 2, run locally) finds many more windows than image analysis; its models are downloaded "
-                         "once into the project. Procedural "
+                         "once into the project. Balconies are detected by AI segmentation; their projection is the depth "
+                         "setting, because photographs do not measure it. Procedural "
                          "details are only used where no openings were detected.", "faint")
         form.addRow(self.hint)
         splitter.addWidget(scroll)
@@ -392,8 +401,11 @@ class BuildingWorkshop(QWidget):
             visible[key] = photos
         visible["openings"] = photos
         visible["opening_sensitivity"] = visible["opening_depth_m"] = photos and values["openings"] != "none"
-        visible["opening_device"] = visible["opening_refine"] = photos and values["openings"] == "ai"
-        self.form.setRowVisible(self.ai_note, photos and values["openings"] == "ai" and not self.ai_available)
+        ai = values["openings"] == "ai" or values["balconies"] == "ai"
+        visible["opening_device"] = visible["opening_refine"] = photos and ai
+        visible["balconies"] = photos
+        visible["balcony_depth_m"] = photos and values["balconies"] == "ai"
+        self.form.setRowVisible(self.ai_note, photos and ai and not self.ai_available)
         for key, widget in self.widgets.items():
             self.form.setRowVisible(widget, visible.get(key, True))
         count = f" ({self.photo_count:,} in the project)" if self.photo_count else " (none downloaded)"

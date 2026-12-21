@@ -979,7 +979,7 @@ class MainWindow(QMainWindow):
         parts.append(report["summary"] if report else "Wall and roof materials")
         openings = asset.get("opening_report")
         if openings:
-            parts.append(openings["summary"])
+            parts += [text for text in (openings["summary"], openings.get("balcony_summary")) if text]
         if asset.get("facade_details") and not (openings and (openings["windows"] or openings["doors"])):
             parts.append("procedural windows and doors (estimate)")
         if row.get("display_status") == "Source changed":
@@ -1281,7 +1281,10 @@ class MainWindow(QMainWindow):
                 if asset.get("photo_report"):
                     rows.append(("Façade photos", asset["photo_report"]["summary"]))
                 if asset.get("opening_report"):
-                    rows.append(("Openings", asset["opening_report"]["summary"]))
+                    if asset["opening_report"]["summary"]:
+                        rows.append(("Openings", asset["opening_report"]["summary"]))
+                    if asset["opening_report"].get("balcony_summary"):
+                        rows.append(("Balconies", asset["opening_report"]["balcony_summary"]))
                     if asset["opening_report"].get("models"):
                         rows.append(("Opening models", f"{', '.join(asset['opening_report']['models'])} · "
                                                        f"{asset['opening_report'].get('device', 'CPU')}"))

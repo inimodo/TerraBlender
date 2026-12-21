@@ -149,7 +149,7 @@ class FakeSegmenter:
     """Stands in for Grounding DINO and SAM 2: proposes the dark rectangles of a façade texture, plus a
     box around a whole group of windows and a low-fill box, which the pipeline must reject."""
 
-    def detect(self, rgb, threshold):
+    def detect(self, rgb, threshold, prompt="window. door."):
         import cv2
 
         from terrablender.segmentation import Candidate, merge
@@ -162,6 +162,16 @@ class FakeSegmenter:
             a, b = found[0].box, found[1].box
             found.append(Candidate("window", (min(a[0], b[0]) - 2, min(a[1], b[1]) - 2,
                                               max(a[2], b[2]) + 2, max(a[3], b[3]) + 2), 0.9))
+        if "balcony" in prompt and found:
+            # A balcony in front of the highest row of windows: slab 1 m below their sills.
+            top_row = min(item.box[1] for item in found)
+            row = sorted(item.box for item in found if abs(item.box[1] - top_row) < 12)
+            row = row[len(row) // 2 - 1:]
+            texel = 0.04
+            x0, x1 = min(b[0] for b in row[:2]), max(b[2] for b in row[:2])
+            y1 = max(b[3] for b in row[:2])
+            found.append(Candidate("balcony", (x0 - round(0.3 / texel), y1 - round(0.4 / texel),
+                                               x1 + round(0.3 / texel), y1 + round(1.0 / texel)), 0.5))
         return merge(found)
 
     def refine(self, rgb, candidates):
@@ -216,7 +226,9 @@ def test_photographic_facade_generation(tmp_path, monkeypatch, openings):
         "projection": "perspective", "pitch": 12.0, "roll": 0.0, "licence": "CC-BY-SA-4.0", "producer": "Tester",
         "image": project.relative(images / "p1-sd.jpg"), "assets": {}}]}))
     project.set_state("street_imagery", {"catalogues": [project.relative(catalogue)]})
-    project.enqueue("generate", {"stage": "photos", "options": {"openings": openings.removesuffix("-missing")}},
+    mode = openings.removesuffix("-missing")
+    project.enqueue("generate", {"stage": "photos", "options": {
+        "openings": mode, "balconies": "ai" if mode == "ai" else "none"}},
                     [row["id"]])
     assert Worker(project).run_pending()
     [job] = project.jobs()
@@ -250,13 +262,17 @@ def test_photographic_facade_generation(tmp_path, monkeypatch, openings):
         assert "AI estimate from photographs" in summary and "(AI estimate)" in detected["method"]
         assert {model["licence"] for model in detected["models"]} == {"Apache-2.0"}
         assert detected["device"] == "CPU" and job["device"] == "CPU" and detected["candidates"] >= 12
+        # Balconies: built in front of the top floor, their windows turned into balcony doors.
+        assert detected["balconies"]["balconies"] == 1 and detected["balconies"]["estimate"], detected["rejected"]
+        assert detected["balconies"]["balcony_doors"] >= 1 and detected["doors"] >= 1
+        assert "1 balcony (1.2 m deep, assumed)" in options["opening_report"]["balcony_summary"]
     else:
         assert "estimated from photographs" in summary
     if openings == "ai-missing":
         # Without PyTorch the result is labelled as image analysis, never as an AI result.
         assert "image analysis used" in summary and "torch not installed" in detected["fallback"]
         assert "models" not in detected
-    for opening in detected["openings"]:
+    for opening in (item for item in detected["openings"] if item["kind"] == "window"):
         # The block's windows are 1.2 m wide and 1.3 m tall on a 3 m grid (see facade_pattern).
         assert abs(opening["right"] - opening["left"] - 1.2) < 0.25 and abs(opening["top"] - opening["bottom"] - 1.3) < 0.25
     colors = {color for mesh in preview for color in mesh["colors"]}
@@ -426,3 +442,87 @@ def test_real_segmentation_models():
     proposals = model.refine(rgb, model.detect(rgb, 0.2))
     found = openings_from_candidates(rgba, south, proposals, "high")
     assert len(found) >= 15
+
+
+def test_balconies_from_candidates_geometry_and_doors():
+    from terrablender.balconies import (SLAB_M, attach_doors, balcony_geometry, balconies_from_candidates,
+                                        report)
+    from terrablender.openings import Opening
+    from terrablender.segmentation import Candidate
+
+    footprint = box(0, 0, WIDTH, DEPTH)
+    data = extrusion(footprint, 0.0, HEIGHT).data()
+    south = next(facade for facade in extract_facades(data, footprint) if facade.normal @ (0, -1) > 0.99)
+    texel = 0.04
+    width, height = round(south.length / texel), round(south.height / texel)
+    rgba = np.full((height, width, 4), 200, np.uint8)
+
+    def pixels(left, bottom, right, top):
+        return (round((left - south.start) / texel), round((south.top - top) / texel),
+                round((right - south.start) / texel), round((south.top - bottom) / texel))
+
+    candidates = [
+        # A balcony box from slab to the top of the door behind it, on the second floor.
+        Candidate("balcony", pixels(south.start + 2.0, 6.0, south.start + 5.0, 8.6), 0.5),
+        # The same floor, a neighbour that overlaps: joined into one continuous balcony.
+        Candidate("balcony", pixels(south.start + 4.9, 6.1, south.start + 7.0, 7.3), 0.4),
+        Candidate("balcony", pixels(south.start + 8.0, 0.0, south.start + 11.0, 1.2), 0.6),   # ground: terrace
+        Candidate("window", pixels(south.start + 12.0, 6.0, south.start + 13.0, 7.5), 0.8),   # not a balcony
+    ]
+    rejected = {}
+    balconies = balconies_from_candidates(rgba, south, candidates, 1.2, rejected)
+    assert len(balconies) == 1 and rejected == {"balcony height on the façade": 1}
+    [balcony] = balconies
+    assert abs(balcony.left - (south.start + 2.0)) < 0.05 and abs(balcony.right - (south.start + 7.0)) < 0.05
+    assert abs(balcony.bottom - 6.0) < 0.1 and abs(balcony.top - (balcony.bottom + SLAB_M + 1.0)) < 0.1
+    assert balcony.depth == 1.2
+
+    # A window above the railing opens onto the balcony: it becomes a door down to the slab.
+    door = Opening(south.index, "window", south.start + 3.0, south.start + 4.0, 7.0, 8.6, 0.8, 30.0)
+    window = Opening(south.index, "window", south.start + 9.0, south.start + 10.0, 7.0, 8.4, 0.8, 30.0)
+    assert attach_doors([door, window], balconies) == 1
+    assert door.kind == "door" and abs(door.bottom - (balcony.bottom + SLAB_M)) < 1e-9 and window.kind == "window"
+
+    # Slab and railing are closed boxes whose faces point away from their centres; the fronts are textured.
+    mesh = balcony_geometry([south], balconies, {south.index: f"facade-{south.index}"})
+    vertices = np.asarray(mesh["vertices"])
+    assert set(mesh["roles"]) == {f"facade-{south.index}-balcony", f"facade-{south.index}-balcony-slab",
+                                  f"facade-{south.index}-railing"}
+    outward = np.array([*south.normal, 0.0])
+    fronts = [face for face, role in zip(mesh["faces"], mesh["roles"]) if role.endswith("-balcony")]
+    assert len(fronts) == 2 and all(uv for uv, role in zip(mesh["face_uv"], mesh["roles"]) if role.endswith("-balcony"))
+    for face in fronts:
+        points = vertices[face]
+        normal = sum(np.cross(a, b) for a, b in zip(points, np.roll(points, -1, axis=0)))
+        assert normal @ outward > 0
+        assert abs((points - south.point(south.start, 0.0)) @ outward - 1.2).max() < 1e-6
+    # Slab (no face against the wall), railing front and two railing sides (none against the wall):
+    # every face points away from the centre of its own box.
+    sizes, start = [5, 6, 5, 5], 0
+    assert len(mesh["faces"]) == sum(sizes)
+    for size in sizes:
+        group = [vertices[face] for face in mesh["faces"][start:start + size]]
+        centre = np.concatenate(group).mean(axis=0)
+        for points in group:
+            normal = sum(np.cross(a, b) for a, b in zip(points, np.roll(points, -1, axis=0)))
+            assert normal @ (points.mean(axis=0) - centre) > 0
+        start += size
+    data = report(balconies, {"balconies": "ai", "balcony_depth_m": 1.2}, 1)
+    assert data["estimate"] and data["depth_source"].startswith("setting") and data["balcony_doors"] == 1
+
+
+def test_openings_skip_facades_at_the_wrong_scale():
+    """Proposals that are mostly far too small mean the photograph does not show this wall: skip it."""
+    from terrablender.openings import SCALE_SKIPPED, openings_from_candidates
+    from terrablender.segmentation import Candidate
+
+    footprint = box(0, 0, WIDTH, DEPTH)
+    south = next(facade for facade in extract_facades(extrusion(footprint, 0.0, HEIGHT).data(), footprint)
+                 if facade.normal @ (0, -1) > 0.99)
+    rgba = np.full((round(south.height / 0.04), round(south.length / 0.04), 4), 200, np.uint8)
+    tiny = [Candidate("window", (40 + 12 * i, 100, 46 + 12 * i, 108), 0.5) for i in range(20)]
+    real = [Candidate("window", (100 + 75 * i, 200, 130 + 75 * i, 233), 0.6) for i in range(4)]
+    rejected = {}
+    assert openings_from_candidates(rgba, south, tiny + real, rejected=rejected) == []
+    assert rejected[SCALE_SKIPPED] == 1
+    assert len(openings_from_candidates(rgba, south, real)) == 4

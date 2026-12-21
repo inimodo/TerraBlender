@@ -8,7 +8,8 @@ import bpy
 
 
 COLORS = {"ground": "#756c5b", "terrain": "#777d67", "window": "#415766", "door": "#51463d", "frame": "#e7e3db",
-          "door-frame": "#3f342b", "sill": "#cfc8bb"}
+          "door-frame": "#3f342b", "sill": "#cfc8bb",
+          "balcony": "#bdb6aa", "balcony-slab": "#cfc8bb", "railing": "#4f4f4c"}
 
 
 def linear_color(color):

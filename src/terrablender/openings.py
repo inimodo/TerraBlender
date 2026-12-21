@@ -23,6 +23,9 @@ OPENING_MODES = {"none": "None", "ai": "AI segmentation · GPU or CPU", "photos"
 SENSITIVITY = {"low": 1.35, "medium": 1.0, "high": 0.75}
 AI_THRESHOLD = {"low": 0.35, "medium": 0.27, "high": 0.2}
 MIN_FILL = {"low": 0.6, "medium": 0.5, "high": 0.42}
+MIN_SCALE_CHECK = 15            # proposals needed before the scale-consistency check applies
+SCALE_REJECT_SHARE = 0.6
+SCALE_SKIPPED = "façade skipped: photograph scale inconsistent"
 METHOD = ("Dark rectangles in projected street photographs, aligned to shared floor heights and columns "
           "(image-analysis estimate)")
 AI_METHOD = ("Windows and doors segmented in projected street photographs by an open-vocabulary detector "
@@ -223,6 +226,7 @@ def openings_from_candidates(rgba: np.ndarray, facade, candidates, sensitivity: 
     ring = (max(2, round(0.18 / texel_u)), max(2, round(0.18 / texel_z)))
     min_fill = MIN_FILL.get(sensitivity, 0.5)
     rejected = {} if rejected is None else rejected
+    rejected_before = dict(rejected)
 
     def reject(reason):
         rejected[reason] = rejected.get(reason, 0) + 1
@@ -263,10 +267,23 @@ def openings_from_candidates(rgba: np.ndarray, facade, candidates, sensitivity: 
         score = candidate.score * (min(1.0, candidate.fill / 0.8) if candidate.refined else 1.0)
         found.append(Opening(facade.index, kind, left, right, bottom, top, round(float(score), 3),
                              round(contrast, 1)))
+    if len(candidates) >= MIN_SCALE_CHECK and rejected.get("size", 0) - rejected_before.get("size", 0) \
+            >= SCALE_REJECT_SHARE * len(candidates):
+        # Most proposals have impossible sizes: the photograph does not show this wall at its true scale
+        # (a wrong pose, or other buildings seen past it). Cutting the rest would be guesswork.
+        rejected[SCALE_SKIPPED] = rejected.get(SCALE_SKIPPED, 0) + 1
+        return []
     found = regularise(found)
     if complete and found:
         # Template matches must look like the detected windows: a stricter match, but no darkness test.
         added = repeated_windows(gray, covered, facade, found, (texel_u, texel_z), "low", -1e9, grid=True)
+        # Completion fills gaps inside the detected grid; it never extends it or outnumbers the detections.
+        windows = [item for item in found if item.kind == "window"]
+        if windows:
+            span = box(min(o.left for o in windows) - 0.5, min(o.bottom for o in windows) - 0.5,
+                       max(o.right for o in windows) + 0.5, max(o.top for o in windows) + 0.5)
+            added = [item for item in added if span.contains(item.rectangle())]
+            added = sorted(added, key=lambda item: -item.score)[:len(found)]
         found = regularise(found + added)
     return found
 

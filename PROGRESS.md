@@ -361,3 +361,17 @@
 - Files: `providers.py`, `jobs.py`, `region_picker.py`, `README.md`, `tests/test_osm.py`, `tests/test_area_map.py`.
 - Tests: 61 pass, 1 skipped. New: a 620 km² job imported in 9 parts, failing in part 3 and resuming on retry without re-downloading or re-importing finished parts; the dialog refuses an oversized download. Overpass is not reachable from the development container, so a live download of a large area remains to be checked on the user's machine.
 - Known issues: a 700 km² area takes roughly 200 requests (10–20 minutes) on the public servers. For whole cities a local extract (e.g. Geofabrik, converted to GeoJSON) is faster.
+
+## 2026-12-21 — Overpass overload handling
+
+- User report: an OpenStreetMap download stopped after 5 of 20 cells. overpass-api.de answered HTTP 502 (busy), overpass.kumi.systems returned an error page instead of JSON, and maps.mail.ru failed TLS verification ("self-signed certificate in certificate chain"). A cell was retried only three times within about 24 s, so a short overload ended the job.
+- Completed:
+  - Busy servers are waited for: 15, 30, 60, 120 and 240 s (about 8 minutes per cell), with progress "Overpass servers busy; retry 2 of 5 in 30 s (cell 6 of 20)". Cancelling also cancels the wait.
+  - The two overpass-api.de servers (`lz4`, `z`) are tried directly after the balancer, so a 502 from one reaches the other. A server that answers is tried first for the following cells and parts; a busy one moves to the back.
+  - A server whose certificate this computer does not trust is tried once, then skipped for the rest of the job ("certificate not trusted on this computer"). Retrying cannot fix it.
+  - Error pages are read for their reason ("rate_limited", "runtime error …"). A query timeout on a dense cell splits the cell, as before.
+  - Single-cell areas now get the same retries.
+  - When the servers stay down, the job ends with a readable message: the reason per server, how long it waited, how many cells are saved (Retry continues from there), and the suggestion of a local Geofabrik extract.
+- Files: `providers.py`, `jobs.py`, `README.md`, `tests/test_osm.py`.
+- Tests: 62 pass, 1 skipped. New: a replay of the reported failure (502, error page, untrusted certificate) that recovers after two busy rounds, skips the untrusted server and keeps using the server that answered; a readable error when every server stays down.
+- Known issues: the public Overpass servers can be overloaded for long periods. Not verified live: Overpass is blocked from the development container. Only instances listed in the OpenStreetMap wiki are used.

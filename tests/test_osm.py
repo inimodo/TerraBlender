@@ -142,3 +142,51 @@ def test_osm_and_measured_buildings_do_not_duplicate(tmp_path, monkeypatch):
     neighbour.write_text(measured.read_text())
     message = import_buildings(project, neighbour, licence="fixture")
     assert message == "All 1 buildings are already present from other sources."
+
+
+def test_busy_servers_are_waited_for_and_untrusted_ones_skipped(tmp_path, monkeypatch):
+    """The user's failure: overpass-api.de 502, kumi an error page, mail.ru an untrusted certificate."""
+    import ssl
+    import urllib.error
+
+    project = Project.create(tmp_path / "busy")
+    region = Region(16.37, 48.20, 16.40, 48.22)        # 2 × 2 cells
+    calls = []
+    state = {"busy_rounds": 2}
+
+    def respond(request, timeout):
+        server = request.full_url.split("/")[2]
+        calls.append(server)
+        if server == "maps.mail.ru":
+            raise urllib.error.URLError(ssl.SSLCertVerificationError(
+                "certificate verify failed: self-signed certificate in certificate chain"))
+        if server == "overpass.kumi.systems":
+            return Response(b"<html><body><p><strong style=\"color:#FF0000\">Error</strong>: rate_limited</p>")
+        if server == "lz4.overpass-api.de" and state["busy_rounds"] <= 0:
+            state.setdefault("first_ok", len(calls) - 1)
+            query = urllib.parse.parse_qs(request.data.decode())["data"][0]
+            south, west, north, east = map(float, query.split('way["building"](')[1].split(")")[0].split(","))
+            return Response(json.dumps({"elements": [square(len(calls), (west + east) / 2,
+                                                            (south + north) / 2)]}).encode())
+        if server == "z.overpass-api.de":
+            state["busy_rounds"] -= 1
+        raise urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, None)
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    monkeypatch.setattr(providers, "OSM_PAUSE_S", 0)
+    messages = []
+    merged = download_osm(project, region, progress=messages.append)
+    assert len(json.loads(merged.read_text())["elements"]) == len(osm_cells(region)) == 4
+    assert any("retry 2 of 5" in message for message in messages)
+    # The untrusted server was tried once, then skipped for the rest of the download.
+    assert calls.count("maps.mail.ru") == 1
+    # Once lz4 answered, it was asked first for every following cell.
+    assert calls[state["first_ok"]:] == ["lz4.overpass-api.de"] * 4
+
+    # When every server stays down, the job ends with a readable message once the waits run out.
+    monkeypatch.setattr("urllib.request.urlopen", lambda request, timeout: (_ for _ in ()).throw(
+        urllib.error.HTTPError(request.full_url, 502, "Bad Gateway", {}, None)))
+    with pytest.raises(ValueError) as failure:
+        download_osm(project, Region(16.30, 48.10, 16.33, 48.12))
+    text = str(failure.value)
+    assert "HTTP 502 (busy)" in text and "overloaded or unreachable" in text and "Geofabrik" in text

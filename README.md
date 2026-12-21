@@ -78,7 +78,7 @@ Terrain uses smooth normals, hillshading from the north-west and the orthophoto 
 
 | Data | Provider | Licence | Limits |
 | --- | --- | --- | --- |
-| Buildings | OpenStreetMap through Overpass (`overpass-api.de`, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks) | ODbL | 2,500 km², in 2 km cells and 10 km parts |
+| Buildings | OpenStreetMap through Overpass (`overpass-api.de` and its `lz4` and `z` servers, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks; busy servers are waited for up to about 8 minutes per cell) | ODbL | 2,500 km², in 2 km cells and 10 km parts |
 | Elevation | [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), zoom 12 (`elevation-tiles-prod.s3.amazonaws.com`) | Attribution per source | 16 tiles |
 | Orthophoto | [basemap.at](https://basemap.at) Orthofoto, Austria, about 0.3 m (`mapsneu.wien.gv.at`) | CC BY 4.0 | 1,024 tiles, terrain-detail texture limit |
 | Orthophoto | [Sentinel-2 cloudless 2016](https://s2maps.eu) by EOX, worldwide, 10 m (`tiles.maps.eox.at`) | CC BY 4.0 | as above |

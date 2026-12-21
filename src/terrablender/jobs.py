@@ -20,7 +20,7 @@ from .generation import Blender, Cancelled
 from .geo import Region, ensure_reference
 from .imagery_provider import download_orthophoto
 from .project import Project, now
-from .providers import download_osm, import_buildings, osm_part_imported, osm_parts
+from .providers import Endpoints, download_osm, import_buildings, osm_part_imported, osm_parts
 from .street_imagery import download_street_imagery
 from .terrain import detail_limits, import_raster, make_terrain, source_lists
 
@@ -81,6 +81,7 @@ class Worker:
         Each part is imported as soon as it is downloaded, so buildings appear while the rest is
         fetched. Parts already imported are skipped when an interrupted job is retried."""
         parts = osm_parts(region)
+        endpoints = Endpoints()     # servers that answer are tried first for the following parts
         # One project CRS for the whole area, chosen from its centre rather than from the first part.
         ensure_reference(self.project, *region.center)
         imported = skipped = duplicates = empty = 0
@@ -89,7 +90,7 @@ class Worker:
             label = f"Part {index + 1} of {len(parts)} · " if len(parts) > 1 else ""
             self.job_progress(job_id, f"{label}Downloading OpenStreetMap buildings")
             path = download_osm(self.project, part, refresh, check_cancel,
-                                lambda message: self.job_progress(job_id, label + message))
+                                lambda message: self.job_progress(job_id, label + message), endpoints)
             check_cancel()
             if not refresh and osm_part_imported(self.project, path):
                 continue

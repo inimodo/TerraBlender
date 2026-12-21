@@ -30,11 +30,11 @@ from .project import Project, now
 
 OSM_ATTRIBUTION = "© OpenStreetMap contributors (https://www.openstreetmap.org/copyright)"
 OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
-# Public instances tried in order when the main server is unreachable or overloaded.
-OVERPASS_ENDPOINTS = (OVERPASS_ENDPOINT, "https://overpass.kumi.systems/api/interpreter",
+# Public instances, tried in turn. overpass-api.de balances between its two servers (lz4 and z);
+# naming them directly reaches the other one when the balancer answers 502/504 for a busy one.
+OVERPASS_ENDPOINTS = (OVERPASS_ENDPOINT, "https://lz4.overpass-api.de/api/interpreter",
+                      "https://z.overpass-api.de/api/interpreter", "https://overpass.kumi.systems/api/interpreter",
                       "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-# Largest project area for OpenStreetMap buildings: about 625 Overpass queries, well within the
-# public servers' fair-use guidance (fewer than 10,000 queries a day) when run one at a time.
 OSM_LIMIT_KM2 = 2500
 # Areas are split into cells of about this size, each one cached Overpass query.
 OSM_CELL_KM = 2.0
@@ -42,7 +42,9 @@ OSM_CELL_KM = 2.0
 # buildings appear part by part; an interrupted download resumes from the cached cells.
 OSM_PART_KM = 10.0
 OSM_PAUSE_S = 1.0
-OSM_ATTEMPTS = 3
+# When every server is busy, a cell waits and is retried: about 8 minutes in all, which rides out the
+# usual overload periods of the public servers. Cancelling a job also cancels the wait.
+OSM_RETRY_WAITS = (15, 30, 60, 120, 240)
 
 
 @dataclass
@@ -279,40 +281,103 @@ def osm_cells(region: Region, size_km: float = OSM_CELL_KM) -> list[Region]:
     return cells
 
 
-def overpass_query(project: Project, region: Region, refresh: bool) -> tuple[Path, dict]:
+class Endpoints:
+    """The Overpass servers for one download, best first.
+
+    A server that answers moves to the front, a busy one to the back, and one that cannot be used
+    from this computer (for example an untrusted TLS certificate) is skipped for the rest of the job."""
+
+    def __init__(self, endpoints=None):
+        self.order = list(endpoints or OVERPASS_ENDPOINTS)
+        self.unusable: dict[str, str] = {}
+
+    def __iter__(self):
+        return iter([endpoint for endpoint in self.order if endpoint not in self.unusable])
+
+    def worked(self, endpoint):
+        self.order.remove(endpoint)
+        self.order.insert(0, endpoint)
+
+    def busy(self, endpoint):
+        self.order.remove(endpoint)
+        self.order.append(endpoint)
+
+    def unusable_reason(self, endpoint, reason):
+        self.unusable[endpoint] = reason
+
+
+class OverpassUnavailable(ValueError):
+    """No server answered this time; ``transient`` failures are worth waiting for."""
+
+    def __init__(self, message, transient=True):
+        super().__init__(message)
+        self.transient = transient
+
+
+def host(endpoint: str) -> str:
+    return endpoint.split("/")[2]
+
+
+def error_page(payload: bytes) -> str:
+    """The reason in an Overpass HTML or XML error page ("rate_limited", "runtime error: …")."""
+    text = payload[:4000].decode("utf-8", "replace")
+    found = re.search(r"<strong[^>]*>\s*Error\s*</strong>\s*:?\s*([^<]+)", text) or \
+        re.search(r"<remark>\s*([^<]+)", text)
+    return " ".join(found.group(1).split())[:120] if found else "not a JSON answer"
+
+
+def overpass_query(project: Project, region: Region, refresh: bool, endpoints: Endpoints | None = None,
+                   ) -> tuple[Path, dict]:
     """Run one cached building query; returns the cached file and its document."""
+    import ssl
+
     query = osm_query(region)
     cached = overpass_cache(project, region)
     if cached.is_file() and not refresh:
         return cached, json.loads(cached.read_text(encoding="utf-8"))
+    endpoints = endpoints or Endpoints()
     failures = []
-    for endpoint in OVERPASS_ENDPOINTS:
+    for endpoint in endpoints:
         request = urllib.request.Request(
             endpoint, data=urllib.parse.urlencode({"data": query}).encode(),
             headers={"User-Agent": f"TerraBlender/{__version__} (https://github.com/inimodo/TerraBlender)"},
         )
         try:
-            with urllib.request.urlopen(request, timeout=50) as response:
+            with urllib.request.urlopen(request, timeout=90) as response:
                 payload = response.read(64 * 1024 * 1024 + 1)
             if len(payload) > 64 * 1024 * 1024:
                 raise OverpassTooLarge("The Overpass response is too large.")
             try:
                 document = json.loads(payload)
             except ValueError:
-                failures.append(f"{endpoint.split('/')[2]}: incomplete response")
+                reason = error_page(payload)
+                if "runtime error" in reason and ("timed out" in reason or "memory" in reason):
+                    raise OverpassTooLarge(reason)
+                failures.append(f"{host(endpoint)}: {reason}")
+                endpoints.busy(endpoint)
                 continue
+            endpoints.worked(endpoint)
             break
         except urllib.error.HTTPError as error:
-            if error.code not in {429, 502, 503, 504}:
-                raise ValueError(f"Overpass returned HTTP {error.code}. Check network access or import a local file.") from error
-            failures.append(f"{endpoint.split('/')[2]}: HTTP {error.code}")
+            if error.code not in {429, 500, 502, 503, 504}:
+                raise OverpassUnavailable(f"Overpass ({host(endpoint)}) returned HTTP {error.code}. "
+                                          "Check network access or import a local file.", transient=False) from error
+            label = {429: "too many requests", 502: "busy", 503: "busy", 504: "timed out"}.get(error.code, "error")
+            failures.append(f"{host(endpoint)}: HTTP {error.code} ({label})")
+            endpoints.busy(endpoint)
         except (urllib.error.URLError, TimeoutError, OSError) as error:
-            failures.append(f"{endpoint.split('/')[2]}: {getattr(error, 'reason', error)}")
+            reason = getattr(error, "reason", error)
+            if isinstance(reason, ssl.SSLCertVerificationError) or "CERTIFICATE_VERIFY_FAILED" in str(reason):
+                # Retrying cannot help: this computer does not trust the server's certificate.
+                endpoints.unusable_reason(endpoint, "certificate not trusted on this computer")
+                failures.append(f"{host(endpoint)}: certificate not trusted on this computer")
+                continue
+            failures.append(f"{host(endpoint)}: {'timed out' if isinstance(reason, TimeoutError) else reason}")
+            endpoints.busy(endpoint)
     else:
-        if all("429" in failure for failure in failures):
-            raise ValueError("Overpass is rate limiting requests. Wait before retrying or import a local file.")
-        raise ValueError("No Overpass server could be reached (" + "; ".join(failures) + "). "
-                         "Check network access or import a local file.")
+        failures += [f"{host(e)}: {reason}" for e, reason in endpoints.unusable.items()
+                     if not any(f.startswith(host(e) + ":") for f in failures)]
+        raise OverpassUnavailable("No Overpass server answered (" + "; ".join(failures) + ").")
     if document.get("remark") and "runtime error" in document["remark"]:
         raise OverpassTooLarge(document["remark"])
     osm_features(document)
@@ -355,39 +420,38 @@ def osm_parts(region: Region) -> list[Region]:
 
 
 def download_osm(project: Project, region: Region, refresh: bool = False, check_cancel=lambda: None,
-                 progress=lambda message: None) -> Path:
+                 progress=lambda message: None, endpoints: Endpoints | None = None) -> Path:
     """Download OpenStreetMap buildings for a region of up to OSM_LIMIT_KM2 into one merged file.
 
     The region is fetched as separately cached cells, one request at a time, and merged. Large
     areas should be fetched part by part (see ``osm_parts``)."""
     check_osm_area(region)
     pending = osm_cells(region)
-    if len(pending) == 1:
-        try:
-            return overpass_query(project, region, refresh)[0]
-        except OverpassTooLarge:
-            pending = osm_cells_split(region)
-    elements, endpoints, files, done, total = {}, set(), [], 0, len(pending)
+    elements, used, files, done, total = {}, set(), [], 0, len(pending)
+    endpoints = endpoints if endpoints is not None else Endpoints()
     while pending:
         check_cancel()
         cell = pending.pop(0)
         progress(f"Downloading OpenStreetMap buildings, cell {done + 1} of {total}")
         cached = None
         try:
-            for attempt in range(OSM_ATTEMPTS):
+            for attempt in range(len(OSM_RETRY_WAITS) + 1):
                 fresh = refresh or not overpass_cache(project, cell).is_file()
                 try:
-                    cached, document = overpass_query(project, cell, refresh)
+                    cached, document = overpass_query(project, cell, refresh, endpoints)
                     break
-                except ValueError as error:
-                    transient = "rate limiting" in str(error) or "could be reached" in str(error)
-                    if isinstance(error, OverpassTooLarge) or not transient or attempt == OSM_ATTEMPTS - 1:
-                        if done:
-                            raise ValueError(f"{error} {done} of {total} cells were saved; retrying the "
-                                             "download continues from the saved cells.") from error
-                        raise
-                    progress(f"Overpass busy, retrying cell {done + 1} of {total}")
-                    for _ in range(int(OSM_PAUSE_S * 8 * (attempt + 1) * 4)):
+                except OverpassUnavailable as error:
+                    if not error.transient or attempt == len(OSM_RETRY_WAITS) or not list(endpoints):
+                        saved = (f" {done} of {total} cells are saved; retrying the job continues from there."
+                                 if done else "")
+                        raise OverpassUnavailable(
+                            f"{error} The public Overpass servers are overloaded or unreachable; waited "
+                            f"{sum(OSM_RETRY_WAITS[:attempt]) // 60} minutes.{saved} Try again later, or import a "
+                            "local extract (for example from Geofabrik) as GeoJSON.", transient=False) from error
+                    wait = OSM_RETRY_WAITS[attempt]
+                    progress(f"Overpass servers busy; retry {attempt + 1} of {len(OSM_RETRY_WAITS)} in {wait} s "
+                             f"(cell {done + 1} of {total})")
+                    for _ in range(int(wait * 4 * OSM_PAUSE_S)):    # OSM_PAUSE_S = 0 in tests
                         check_cancel()
                         time.sleep(0.25)
         except OverpassTooLarge:
@@ -402,11 +466,13 @@ def download_osm(project: Project, region: Region, refresh: bool = False, check_
         files.append(cached.name)
         recorded = cached.with_suffix(".endpoint")
         if recorded.is_file():
-            endpoints.add(recorded.read_text(encoding="utf-8").strip())
+            used.add(recorded.read_text(encoding="utf-8").strip())
         for element in document["elements"]:
             elements[(element["type"], element["id"])] = element
         if fresh and pending:
             time.sleep(OSM_PAUSE_S)  # Be gentle with the shared public servers.
+    if total == 1:
+        return cached        # one cell: its cached answer is the download
     key = hashlib.sha256(json.dumps(sorted(files)).encode()).hexdigest()
     merged = project.file(f"data/osm/merged-{key}.json")
     if not merged.is_file() or refresh:
@@ -416,7 +482,7 @@ def download_osm(project: Project, region: Region, refresh: bool = False, check_
             json.dump(document, stream)
             temporary = Path(stream.name)
         temporary.replace(merged)
-        merged.with_suffix(".endpoint").write_text(", ".join(sorted(endpoints)) or OVERPASS_ENDPOINT,
+        merged.with_suffix(".endpoint").write_text(", ".join(sorted(used)) or OVERPASS_ENDPOINT,
                                                    encoding="utf-8")
     return merged
 

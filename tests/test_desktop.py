@@ -346,3 +346,76 @@ def test_multi_file_building_import_area_outline_and_automatic_osm(tmp_path, mon
     window.thread_pool.waitForDone()
     window.close()
     app.processEvents()
+
+
+def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "workshop")
+    features = []
+    for index in range(3):
+        lon = 11 + index * 0.0003
+        features.append({"type": "Feature", "id": f"house-{index}", "properties": {"name": f"House {index}", "height": 9},
+                         "geometry": {"type": "Polygon", "coordinates": [[[lon, 48], [lon + 0.0001, 48],
+                                                                          [lon + 0.0001, 48.0001], [lon, 48.0001],
+                                                                          [lon, 48]]]}})
+    source = tmp_path / "houses.geojson"
+    source.write_text(json.dumps({"type": "FeatureCollection", "features": features}), encoding="utf-8")
+    import_buildings(project, source)
+    window = MainWindow(project.path)
+    monkeypatch.setattr(window, "ensure_worker", lambda: None)
+    window.show()
+    wait_for(lambda: window.listed_count() == 3)
+    names = {row["name"]: identity for identity, row in window.buildings.items()}
+
+    # Clicking a building opens the workshop with its source geometry.
+    window.select_in_view(names["House 0"], False)
+    workshop = window.workshop
+    assert window.workshop_dock.isVisible()
+    assert workshop.title.text() == "House 0" and workshop.generate_button.isEnabled()
+    assert len(workshop.input_view.meshes) == 1 and not workshop.output_view.meshes
+    assert "Not generated" in workshop.output_caption.text()
+
+    # Every change is saved with the project and restored when it is opened again.
+    stage = workshop.widgets["stage"]
+    stage.setCurrentIndex(stage.findData("photos"))
+    texel = workshop.widgets["texel_cm"]
+    texel.setCurrentIndex(texel.findData(2.0))
+    workshop.widgets["wall_color"].set_value("#9a5444")
+    workshop.emit_settings()
+    saved = Project.open(project.path).settings()["generation"]
+    assert saved["stage"] == "photos" and saved["texel_cm"] == 2.0 and saved["wall_color"] == "#9a5444"
+    workshop.generate_button.click()
+    [job] = project.jobs()
+    payload = json.loads(job["payload"])
+    assert job["building_id"] == names["House 0"] and payload["stage"] == "photos"
+    assert payload["options"]["photo_facades"] and payload["options"]["texel_cm"] == 2.0
+
+    # Auto generate waits for the running building, then queues the next one with the same settings.
+    workshop.auto.click()
+    assert Project.open(project.path).settings()["workshop"]["auto_generate"] is True
+    assert len(project.jobs()) == 1
+    with project.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'succeeded'")
+    window.refresh()
+    jobs = project.jobs()
+    assert len(jobs) == 2 and jobs[0]["building_id"] == names["House 1"]
+    assert json.loads(jobs[0]["payload"])["options"]["wall_color"] == "#9a5444"
+    assert window.selected == {names["House 1"]}
+    with project.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'succeeded'")
+    window.refresh()
+    assert project.jobs()[0]["building_id"] == names["House 2"]
+    with project.connect() as connection:
+        connection.execute("UPDATE jobs SET state = 'succeeded'")
+    window.refresh()
+    # Nothing is left: auto generate turns itself off and the setting is saved.
+    assert len(project.jobs()) == 3 and not workshop.auto.isChecked()
+    assert Project.open(project.path).settings()["workshop"]["auto_generate"] is False
+    window.close()
+
+    reopened = MainWindow(project.path)
+    assert reopened.workshop.values()["texel_cm"] == 2.0
+    assert reopened.workshop.values()["wall_color"] == "#9a5444"
+    assert reopened.workshop.values()["stage"] == "photos"
+    reopened.close()

@@ -195,7 +195,8 @@ class Worker:
                     self.finish(job_id, "succeeded", message)
                 case "generate":
                     self.job_progress(job_id, "Generating building asset")
-                    asset = generation.build(self.project, job, blender)
+                    asset = generation.build(self.project, job, blender,
+                                             lambda message: self.job_progress(job_id, message))
                     check_cancel()
                     self.publish(job, blender, asset=asset, message="Building and scene saved")
                 case "import_raster" | "fetch_elevation" | "fetch_orthophoto":

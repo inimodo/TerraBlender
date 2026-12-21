@@ -13,7 +13,7 @@ from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
 from .heights import building_shift, shifted
-from .photo_facades import summary as photo_summary, texture_building
+from .photo_facades import PHOTO_DEFAULTS, photo_settings, summary as photo_summary, texture_building
 from .project import Project, write_json
 from .system import NO_WINDOW, find_blender
 from .terrain import elevation_at, load_grid
@@ -82,7 +82,8 @@ class Blender:
 def generation_options(project: Project, building: dict, stage: str, changes: dict) -> dict:
     if stage not in {"all", "geometry", "materials", "details", "photos"}:
         raise ValueError("Choose a supported generation stage.")
-    defaults = {"photo_facades": False, **project.settings()["generation"]}
+    defaults = {"photo_facades": False, **PHOTO_DEFAULTS, **project.settings()["generation"]}
+    defaults.pop("stage", None)
     existing = json.loads(building["asset_settings"]) if building.get("asset_settings") else {}
     if stage in {"materials", "details"}:
         if not existing:
@@ -120,6 +121,7 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
             raise ValueError("Building height must be greater than zero and at most 2,000 metres.")
         options.update(base_z=elevation if elevation is not None else 0.0, height=height, vertical_shift=vertical_shift,
                        height_source=height_source, mesh_source=mesh_source, elevation_source=elevation_source)
+    options.update(photo_settings(options))
     for field in ("wall_color", "roof_color"):
         if not re.fullmatch(r"#[\da-fA-F]{6}", options[field]):
             raise ValueError("Wall and roof colors must use the #RRGGBB format.")
@@ -130,10 +132,10 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
     return options
 
 
-def photo_geometry(project, building, data, footprint, options, directory, check_cancel):
+def photo_geometry(project, building, data, footprint, options, directory, check_cancel, progress=lambda message: None):
     """Add photographed façade materials and UVs to the mesh data; record what was used."""
     result = texture_building(project, building, data, footprint, options, directory, load_grid(project),
-                              check_cancel)
+                              check_cancel, progress)
     report = result["report"]
     write_json(directory / "facade_photos.json", report)
     textured = report.get("textured_facades", [])
@@ -148,7 +150,7 @@ def photo_geometry(project, building, data, footprint, options, directory, check
     return data, options
 
 
-def build(project: Project, job: dict, blender: Blender) -> dict:
+def build(project: Project, job: dict, blender: Blender, progress=lambda message: None) -> dict:
     with project.connect() as connection:
         row = connection.execute("""
             SELECT b.*, a.path AS asset_path, a.settings AS asset_settings,
@@ -183,12 +185,15 @@ def build(project: Project, job: dict, blender: Blender) -> dict:
                     else extrusion(footprint, options["base_z"], options["height"]))
     data = geometry.data() if geometry else None
     if data and options.get("photo_facades"):
-        data, options = photo_geometry(project, building, data, footprint, options, directory, blender.check_cancel)
+        progress("Texturing façades from street photographs")
+        data, options = photo_geometry(project, building, data, footprint, options, directory, blender.check_cancel,
+                                       progress)
     elif not reuse:
         options.pop("photo_report", None)
     details = None
     if options["facade_details"] and options["mesh_source"].startswith("Footprint") and stage != "materials":
         details = facade_panels(footprint, options["base_z"], options["height"]).data()
+    progress("Building the Blender asset")
     blender.run("asset", building={"id": building["id"], "name": building["name"], "provenance": provenance},
                 stage=stage, options=options, directory=str(directory), details=details,
                 previous_asset=str(project.file(building["asset_path"]) / "building.blend") if reuse else None,

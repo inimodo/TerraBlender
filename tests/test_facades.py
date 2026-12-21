@@ -201,3 +201,72 @@ def test_photographic_facade_generation(tmp_path):
     assert b"image/png" in (directory / "building.glb").read_bytes()
     scene = SceneLoader().read(project)
     assert any(isinstance(mesh, TexturedMesh) for mesh in scene.output)
+
+
+def test_batched_pose_search_matches_single_poses():
+    from terrablender.facades import alignment, alignments
+
+    rng = np.random.default_rng(1)
+    edges = rng.random((300, 400)).astype(np.float32)
+    points = rng.normal(size=(5000, 3)) * [20, 20, 5] + [0, 30, 8]
+    for projection, fov in (("perspective", math.radians(70)), ("equirectangular", None)):
+        camera = Camera(1.0, -2.0, 1.6, 0.3, 0.05, 0.02, fov, projection, 800, 600)
+        headings = camera.heading + np.radians(rng.uniform(-10, 10, 40))
+        pitches = camera.pitch + np.radians(rng.uniform(-5, 5, 40))
+        heights = rng.uniform(1, 3, 40)
+        batch = alignments(camera, headings, pitches, heights, points, edges, 0.5)
+        single = [alignment(Camera(**{**camera.__dict__, "heading": h, "pitch": p, "z": z}), points, edges, 0.5)
+                  for h, p, z in zip(headings, pitches, heights)]
+        assert np.allclose(batch, single, atol=1e-4)
+
+
+def test_blending_matches_exposure_without_ghosting():
+    footprint = box(0, 0, WIDTH, DEPTH)
+    geometry = extrusion(footprint, 0.0, HEIGHT).data()
+    south = next(f for f in extract_facades(geometry, footprint) if f.normal @ (0, -1) > 0.99)
+    obstacles = Obstacles.build([(footprint, HEIGHT)])
+    left = Camera(4.0, -14.0, 1.6, math.radians(-10), pitch=math.radians(25), fov=math.radians(80),
+                  width=960, height=720)
+    right = Camera(16.0, -14.0, 1.6, math.radians(10), pitch=math.radians(25), fov=math.radians(80),
+                   width=960, height=720)
+    bright = render(left).astype(np.float32)
+    dark = render(right).astype(np.float32) * 0.7            # the second photograph is under-exposed
+    views = [(left, bright, 1.0), (right, dark, 1.0)]
+    hard, used = project_facade(south, views, obstacles, blend=False)
+    soft, _ = project_facade(south, views, obstacles, blend=True)
+    assert min(used) > 0 and (hard[..., 3] == soft[..., 3]).all()
+    height, width = soft.shape[:2]
+    u = south.start + (np.arange(width) + 0.5) / width * south.length
+    z = south.top - (np.arange(height) + 0.5) / height * south.height
+    expected = facade_pattern(u[None, :], z[:, None])
+    seen = soft[..., 3] > 0
+    error = {name: float(np.abs(image[..., :3][seen].astype(float) - expected[seen]).mean())
+             for name, image in (("hard", hard), ("soft", soft))}
+    # Colours of the darker photograph are matched to the brighter one, so the façade is closer to the truth.
+    assert error["soft"] < error["hard"] * 0.6
+    # Away from the seam each texel keeps one photograph: no ghosting from a second view.
+    east = soft[:, int(width * 0.85):, :3][seen[:, int(width * 0.85):]].astype(float)
+    truth = expected[:, int(width * 0.85):][seen[:, int(width * 0.85):]]
+    assert np.abs(east - truth).mean() < 12
+
+
+def test_photo_settings_are_validated_and_carried_into_generation(tmp_path):
+    from terrablender.generation import generation_options
+    from terrablender.photo_facades import PHOTO_DEFAULTS, photo_settings
+    from terrablender.project import Project
+    from terrablender.providers import import_buildings
+
+    assert photo_settings({}) == PHOTO_DEFAULTS
+    clamped = photo_settings({"photos_per_facade": 40, "photo_distance_m": 1, "texel_cm": 0.1,
+                              "max_texture_px": 99999, "refine_poses": 0})
+    assert clamped == {**PHOTO_DEFAULTS, "photos_per_facade": 8, "photo_distance_m": 10.0, "texel_cm": 1.0,
+                       "max_texture_px": 8192, "refine_poses": False}
+    project = Project.create(tmp_path / "settings")
+    source = tmp_path / "one.geojson"
+    source.write_text(json.dumps({"type": "Feature", "properties": {"height": 9}, "geometry": {
+        "type": "Polygon", "coordinates": [[[11, 48], [11.0001, 48], [11.0001, 48.0001], [11, 48.0001], [11, 48]]]}}))
+    import_buildings(project, source)
+    project.mutate_settings(lambda data: data["generation"].update({"texel_cm": 2.0, "stage": "photos"}))
+    [row] = project.buildings()
+    options = generation_options(project, project.building(row["id"]), "all", {"photos_per_facade": 2})
+    assert options["texel_cm"] == 2.0 and options["photos_per_facade"] == 2 and "stage" not in options

@@ -3,19 +3,38 @@
 from __future__ import annotations
 
 import json
+import os
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image, ImageOps
 from shapely.geometry import shape
 
-from .facades import (EYE_HEIGHT, MAX_DISTANCE_M, PHOTOS_PER_FACADE, Obstacles, camera_for, evaluate, extract_facades,
-                      facade_uvs, project_facade, refine_pose)
+from .facades import (EYE_HEIGHT, MAX_DISTANCE_M, MAX_TEXTURE_PX, PHOTOS_PER_FACADE, TEXEL_M, Obstacles, camera_for,
+                      evaluate, extract_facades, facade_uvs, project_facade, refine_pose)
 from .heights import building_shift
 from .street_imagery import merge_catalogues, photo_positions
 from .terrain import elevation_at
 
 MAX_PHOTO_PX = 4096
 MIN_TEXTURE_COVERAGE = 0.02
+
+# Façade settings, editable per generation and stored with each building version.
+PHOTO_DEFAULTS = {"photos_per_facade": PHOTOS_PER_FACADE, "photo_distance_m": MAX_DISTANCE_M,
+                  "texel_cm": TEXEL_M * 100, "max_texture_px": MAX_TEXTURE_PX, "refine_poses": True,
+                  "blend_photos": True}
+
+
+def photo_settings(options: dict) -> dict:
+    """Validated façade settings from generation options."""
+    values = {**PHOTO_DEFAULTS, **{key: options[key] for key in PHOTO_DEFAULTS if options.get(key) is not None}}
+    values["photos_per_facade"] = int(min(8, max(1, values["photos_per_facade"])))
+    values["photo_distance_m"] = float(min(150.0, max(10.0, values["photo_distance_m"])))
+    values["texel_cm"] = float(min(20.0, max(1.0, values["texel_cm"])))
+    values["max_texture_px"] = int(min(8192, max(256, values["max_texture_px"])))
+    values["refine_poses"] = bool(values["refine_poses"])
+    values["blend_photos"] = bool(values["blend_photos"])
+    return values
 
 
 def building_extent(row, grid):
@@ -45,8 +64,11 @@ def load_photo(project, photo):
 def texture_building(project, building, geometry: dict, footprint, options: dict, directory, grid,
                      check_cancel=lambda: None, progress=lambda message: None) -> dict:
     """Write façade textures into directory/textures and return the Blender geometry additions and report."""
+    settings_used = photo_settings(options)
+    distance = settings_used["photo_distance_m"]
     report = {"photos_near": 0, "photos_without_pose": 0, "photos_missing_image": 0, "facades": 0,
-              "textured_facades": [], "method": "Street photographs projected onto façade planes"}
+              "textured_facades": [], "method": "Street photographs projected onto façade planes",
+              "settings": settings_used}
     street = project.state("street_imagery")
     facades = extract_facades(geometry, footprint)
     report["facades"] = len(facades)
@@ -57,19 +79,19 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
     pictures = merge_catalogues(project, street["catalogues"])
     positions = photo_positions(pictures, settings, grid)
     near = [index for index, (x, y, _, _) in enumerate(positions)
-            if footprint.distance(shape({"type": "Point", "coordinates": (x, y)})) <= MAX_DISTANCE_M]
+            if footprint.distance(shape({"type": "Point", "coordinates": (x, y)})) <= distance]
     report["photos_near"] = len(near)
     if not near:
-        report["note"] = f"No street photographs within {MAX_DISTANCE_M:g} m"
+        report["note"] = f"No street photographs within {distance:g} m"
         return {"report": report}
 
     # Outlines of this and neighbouring buildings with known heights, for occlusion and pose refinement.
     outlines = [(footprint, options["base_z"], options["base_z"] + options["height"], bool(building["surfaces"]))]
-    for row in project.buildings_near(footprint.bounds, MAX_DISTANCE_M * 1.5):
+    for row in project.buildings_near(footprint.bounds, distance * 1.5):
         if row["id"] == building["id"]:
             continue
         extent = building_extent(row, grid)
-        if extent and extent[0].distance(footprint) <= MAX_DISTANCE_M * 1.5:
+        if extent and extent[0].distance(footprint) <= distance * 1.5:
             outlines.append(extent)
     obstacles = Obstacles.build([(geometry_, top) for geometry_, _, top, _ in outlines])
     report["occluders"] = len(outlines) - 1
@@ -95,24 +117,44 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
     for facade in facades:
         candidates = []
         for identity, (_, camera) in cameras.items():
-            quality = evaluate(facade, camera, obstacles)
+            quality = evaluate(facade, camera, obstacles, distance)
             if quality:
                 candidates.append((quality["score"], identity, quality))
         candidates.sort(reverse=True)
-        ranking[facade.index] = candidates[:PHOTOS_PER_FACADE]
+        ranking[facade.index] = candidates[:settings_used["photos_per_facade"]]
     used = sorted({identity for candidates in ranking.values() for _, identity, _ in candidates})
     images, poses = {}, {}
-    for count, identity in enumerate(used):
-        check_cancel()
-        progress(f"Matching camera {count + 1}/{len(used)}")
+
+    def match(identity):
         photo, camera = cameras[identity]
         image = load_photo(project, photo)
-        refined, refinement = refine_pose(camera, image, outlines, obstacles)
-        cameras[identity] = (photo, refined)
-        images[identity] = np.asarray(image, dtype=np.float32)
-        poses[identity] = {"reported": camera.pose(), "used": refined.pose(), "refinement": refinement,
-                           "assumed_camera_height_m": None if refinement["accepted"]
-                           else EYE_HEIGHT[camera.projection]}
+        if settings_used["refine_poses"]:
+            refined, refinement = refine_pose(camera, image, outlines, obstacles)
+        else:
+            refined, refinement = camera, {"method": "Reported pose", "accepted": False,
+                                           "reason": "Pose refinement turned off"}
+        return identity, camera, refined, refinement, np.asarray(image, dtype=np.float32)
+
+    # Each photograph is matched independently, so all cores work on them at once.
+    progress(f"Matching {len(used)} camera{'s' if len(used) != 1 else ''}")
+    workers = max(1, min(len(used), os.cpu_count() or 1))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(match, identity) for identity in used]
+        try:
+            results = []
+            for count, future in enumerate(futures):
+                check_cancel()
+                results.append(future.result())
+                progress(f"Matched camera {count + 1}/{len(used)}")
+        except BaseException:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        for identity, camera, refined, refinement, pixels in results:
+            cameras[identity] = (cameras[identity][0], refined)
+            images[identity] = pixels
+            poses[identity] = {"reported": camera.pose(), "used": refined.pose(), "refinement": refinement,
+                               "assumed_camera_height_m": None if refinement["accepted"]
+                               else EYE_HEIGHT[camera.projection]}
 
     textures = directory / "textures"
     roles = list(geometry["roles"])
@@ -128,12 +170,13 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
         views = []
         for score, identity, _ in candidates:
             # Re-evaluate with the refined pose; a refined camera may no longer see this façade.
-            quality = evaluate(facade, cameras[identity][1], obstacles)
+            quality = evaluate(facade, cameras[identity][1], obstacles, distance)
             if quality:
                 views.append((cameras[identity][1], images[identity], quality["score"]))
         if not views:
             continue
-        rgba, counts = project_facade(facade, views, obstacles)
+        rgba, counts = project_facade(facade, views, obstacles, texel_m=settings_used["texel_cm"] / 100,
+                                      max_px=settings_used["max_texture_px"], blend=settings_used["blend_photos"])
         coverage = float((rgba[..., 3] > 0).mean())
         if coverage < MIN_TEXTURE_COVERAGE:
             continue

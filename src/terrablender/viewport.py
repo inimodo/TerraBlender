@@ -603,12 +603,19 @@ class Viewport(QWidget):
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         if not self.meshes:
             painter.setPen(QColor(VIEW_COLORS["text"]))
-            message = ("Import buildings or elevation data, or choose an area" if self.source
-                       else "Generate a building to preview its Blender asset")
+            message = self.empty_message()
             painter.drawText(self.rect().adjusted(20, 20, -20, -20), Qt.AlignmentFlag.AlignCenter | Qt.TextFlag.TextWordWrap, message)
         self.paint_area(painter)
         self.paint_photos(painter)
         self.paint_overlay(painter, spacing)
+
+    def empty_message(self):
+        return ("Import buildings or elevation data, or choose an area" if self.source
+                else "Generate a building to preview its Blender asset")
+
+    def controls_text(self):
+        return ("W A S D move · Q / E height · Shift faster · Esc release" if self.flying
+                else "Left-click select · Middle-drag pan · Scroll zoom · Right-click fly")
 
     def paint_area(self, painter):
         """The saved project area, draped on the terrain, as a dashed outline."""
@@ -695,8 +702,7 @@ class Viewport(QWidget):
         font = painter.font()
         font.setPointSizeF(max(7.5, font.pointSizeF() - 1))
         painter.setFont(font)
-        controls = "W A S D move · Q / E height · Shift faster · Esc release" if self.flying \
-            else "Left-click select · Middle-drag pan · Scroll zoom · Right-click fly"
+        controls = self.controls_text()
         metrics = painter.fontMetrics()
         for text, rect, align in ((controls, QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignLeft),
                                   (f"{spacing:g} m grid", QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignRight)):

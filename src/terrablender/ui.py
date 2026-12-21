@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import shutil
 import subprocess
@@ -37,6 +38,7 @@ from .system import background_flags, find_blender
 from .terrain import TERRAIN_DETAIL, geographic_bounds
 from .theme import COLORS, dot, icon
 from .viewport import STATUS_COLORS, SceneLoader, Viewport
+from .workshop import BuildingWorkshop, input_mesh
 
 PHOTO_RADIUS_M = 40.0
 
@@ -211,6 +213,9 @@ class MainWindow(QMainWindow):
         self.scene_signals.ready.connect(self.scene_loaded)
         self.scene_signals.progress.connect(lambda message: self.statusBar().showMessage(message))
         self.last_scene_load = 0.0
+        self.output_by_building = {}
+        self.workshop_key = None
+        self.auto_done = set()
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(1)
 
@@ -225,7 +230,14 @@ class MainWindow(QMainWindow):
         self.update_recent_menu()
         self.buildings_dock = self.dock("Buildings", self.inspector(), Qt.DockWidgetArea.RightDockWidgetArea)
         self.jobs_dock = self.dock("Jobs", self.queue_panel(), Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.workshop = BuildingWorkshop()
+        self.workshop.settings_changed.connect(self.save_generation_settings)
+        self.workshop.workshop_changed.connect(self.save_workshop_state)
+        self.workshop.generate_requested.connect(self.generate_from_workshop)
+        self.workshop_dock = self.dock("Building", self.workshop, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.workshop_dock.hide()
         self.view_menu.addSeparator()
+        self.view_menu.addAction(self.workshop_dock.toggleViewAction())
         self.view_menu.addAction(self.buildings_dock.toggleViewAction())
         self.view_menu.addAction(self.jobs_dock.toggleViewAction())
         self.create_status_bar()
@@ -730,6 +742,12 @@ class MainWindow(QMainWindow):
         self.dismissed_notice = None
         self.selected.clear()
         self.buildings.clear()
+        self.output_by_building = {}
+        self.workshop_key = None
+        self.auto_done = set()
+        settings = project.settings()
+        self.workshop.set_values(settings.get("generation", {}), settings.get("workshop", {}))
+        self.workshop.set_building(None)
         self.search.clear()
         self.notice.hide()
         for view in (self.source, self.output):
@@ -900,6 +918,145 @@ class MainWindow(QMainWindow):
 
         self.guarded(save)
 
+    # -------------------------------------------------------------- workshop
+    def save_generation_settings(self, values):
+        if self.project:
+            self.guarded(lambda: self.project.mutate_settings(lambda data: data["generation"].update(values)))
+
+    def save_workshop_state(self, state):
+        if not self.project:
+            return
+        self.guarded(lambda: self.project.mutate_settings(
+            lambda data: data.__setitem__("workshop", {**data.get("workshop", {}), **state})))
+        if state["auto_generate"]:
+            self.auto_done.clear()
+            self.auto_step(self.project.jobs(), self.project.state("queue_paused", False))
+        self.update_workshop_job()
+
+    def generate_from_workshop(self, identity, stage, options):
+        self.auto_done.add(identity)
+        self.enqueue("generate", {"stage": stage, "options": options}, [identity])
+
+    def workshop_building(self):
+        return next(iter(self.selected)) if len(self.selected) == 1 else None
+
+    def building_triangles(self, identity):
+        batch = next((mesh for mesh in (self.scene.source if self.scene else []) if mesh.kind == "batch"), None)
+        if batch is None or identity not in batch.index:
+            return np.zeros((0, 3, 3), np.float32)
+        return batch.triangles[batch.owners == batch.index[identity]]
+
+    def update_workshop(self):
+        identity = self.workshop_building()
+        row = self.buildings.get(identity)
+        if row is None:
+            if self.workshop_key is not None:
+                self.workshop.set_building(None)
+                self.workshop_key = None
+            self.update_workshop_job()
+            return
+        key = (identity, row["active_version"], row["display_status"], id(self.scene))
+        if key == self.workshop_key:
+            return
+        reframe = self.workshop_key is None or self.workshop_key[0] != identity
+        self.workshop_key = key
+        source = input_mesh(identity, self.building_triangles(identity))
+        self.workshop.set_building(row, [source] if source else [], self.output_by_building.get(identity, []),
+                                   reframe)
+        self.workshop.set_output_summary(self.output_summary(row))
+        if reframe:
+            self.workshop_dock.show()
+            self.workshop_dock.raise_()
+        self.update_workshop_job()
+
+    @staticmethod
+    def output_summary(row):
+        if not row.get("asset_settings"):
+            return "Not generated"
+        asset = json.loads(row["asset_settings"])
+        parts = [asset.get("mesh_source", "Generated")]
+        report = asset.get("photo_report")
+        parts.append(report["summary"] if report else "Wall and roof materials")
+        if asset.get("facade_details"):
+            parts.append("procedural windows and doors (estimate)")
+        if row.get("display_status") == "Source changed":
+            parts.append("source changed since generation")
+        return " · ".join(parts)
+
+    def update_workshop_job(self):
+        identity = self.workshop_building()
+        job = next((job for job in self.jobs.values() if job["building_id"] == identity
+                    and job["kind"] == "generate"), None) if identity else None
+        upcoming = None
+        if self.workshop.auto.isChecked() and self.project:
+            following = self.next_in_line(self.active_job_buildings(self.jobs.values()) | {identity})
+            upcoming = self.buildings[following]["name"] if following else "nothing left to generate"
+        self.workshop.set_job(job, upcoming)
+
+    @staticmethod
+    def active_job_buildings(jobs):
+        """Buildings that are being generated or already have a generation job, even if the loaded scene
+        still lists them as pending."""
+        return {job["building_id"] for job in jobs if job["building_id"]
+                and (job["kind"] == "generate" or job["state"] in {"queued", "running", "publishing"})}
+
+    def next_in_line(self, exclude):
+        """The next pending building after the shown one, in list order or by distance."""
+        exclude = exclude | self.auto_done
+        current = self.workshop_building()
+        order = self.workshop.order.currentData()
+        if order == "nearest" and current in self.buildings:
+            row = self.buildings[current]
+            centre = ((row["minx"] + row["maxx"]) / 2, (row["miny"] + row["maxy"]) / 2)
+            best, nearest = None, math.inf
+            for identity, candidate in self.buildings.items():
+                if candidate["display_status"] != "Pending" or identity in exclude or candidate["minx"] is None:
+                    continue
+                distance = math.hypot((candidate["minx"] + candidate["maxx"]) / 2 - centre[0],
+                                      (candidate["miny"] + candidate["maxy"]) / 2 - centre[1])
+                if distance < nearest:
+                    best, nearest = identity, distance
+            return best
+        rows = self.building_model.rows
+        if not rows:
+            return None
+        start = self.building_model.position.get(current, -1)
+        for offset in range(len(rows)):
+            row = rows[(start + offset) % len(rows)]
+            if row["display_status"] == "Pending" and row["id"] not in exclude:
+                return row["id"]
+        return None
+
+    def auto_step(self, jobs, paused):
+        """With auto generate on and no generation running, generate the next building with the same settings."""
+        if not self.project or not self.workshop.auto.isChecked() or paused or not self.scene:
+            return
+        if any(job["kind"] == "generate" and job["state"] in {"queued", "running", "publishing"} for job in jobs):
+            return
+        current = self.workshop_building()
+        exclude = self.active_job_buildings(jobs)
+        identity = self.next_in_line(exclude)
+        if identity is None:
+            self.workshop.set_auto(False)
+            self.save_workshop_state(self.workshop.workshop_state())
+            self.statusBar().showMessage("Auto generate finished: no pending buildings are left in the list.", 10000)
+            return
+        self.auto_done.add(identity)
+        if identity != current:
+            self.selected = {identity}
+            self.selection_changed()
+            position = self.building_model.position.get(identity)
+            if position is not None:
+                self.building_list.scrollTo(self.building_model.index(position, 0))
+        values = self.workshop.values()
+        stage = values.pop("stage")
+        if stage in {"materials", "details"}:
+            stage = "all"   # A pending building needs its geometry first.
+        if stage == "photos":
+            values["photo_facades"] = True
+        self.guarded(lambda: self.project.enqueue("generate", {"stage": stage, "options": values}, [identity]))
+        self.ensure_worker()
+
     def generation_dialog(self, stage):
         if not self.selected or not self.project:
             return
@@ -962,6 +1119,8 @@ class MainWindow(QMainWindow):
         if rows != self.job_signature:
             self.job_signature = rows
             self.show_jobs(rows)
+            self.auto_step(rows, paused)
+            self.update_workshop_job()
         revision = (self.project.path, self.project.revision())
         # While imports keep changing a large project, reload at most every few seconds.
         busy = len(self.buildings) > 20000 and any(row["state"] == "running" for row in rows)
@@ -984,6 +1143,11 @@ class MainWindow(QMainWindow):
             for i in (0, 1)))
         self.scene = scene
         self.buildings = {row["id"]: row for row in scene.buildings}
+        self.output_by_building = {}
+        for mesh in scene.output:
+            if mesh.building_id:
+                self.output_by_building.setdefault(mesh.building_id, []).append(mesh)
+        self.workshop.set_photo_count(len(scene.photos or []))
         self.selected.intersection_update(self.buildings)
         statuses = {identity: row["display_status"] for identity, row in self.buildings.items()}
         self.source.set_scene(scene.source, statuses, scene.bounds)
@@ -1022,6 +1186,9 @@ class MainWindow(QMainWindow):
         elif not mismatch:
             self.notice.hide()
         self.heights_action.setEnabled(any(row["has_surfaces"] for row in scene.buildings))
+        if self.workshop.auto.isChecked():
+            # A saved auto-generate setting resumes once the project's buildings are known.
+            self.auto_step(self.project.jobs(), self.project.state("queue_paused", False))
         if scene.warnings:
             self.statusBar().showMessage(scene.warnings[0], 12000)
         elif settings["crs"]:
@@ -1078,6 +1245,7 @@ class MainWindow(QMainWindow):
         for view in (self.source, self.output):
             view.set_selection(self.selected)
         self.show_properties()
+        self.update_workshop()
         self.update_actions()
 
     def show_properties(self):

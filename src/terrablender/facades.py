@@ -222,18 +222,33 @@ class Obstacles:
         result = np.full(len(targets), -np.inf)
         if not len(self.tops) or not len(targets):
             return result
-        d = targets - camera_xy                                          # K x 2
-        e = self.ends - self.starts                                      # E x 2
-        w = self.starts[None, :, :] - camera_xy                          # 1 x E x 2
-        denominator = d[:, None, 0] * e[None, :, 1] - d[:, None, 1] * e[None, :, 0]
-        with np.errstate(divide="ignore", invalid="ignore"):
-            t = (w[..., 0] * e[None, :, 1] - w[..., 1] * e[None, :, 0]) / denominator
-            s = (w[..., 0] * d[:, None, 1] - w[..., 1] * d[:, None, 0]) / denominator
-        limit = 1 - margin / np.maximum(np.linalg.norm(d, axis=1), margin * 2)
-        crossing = (np.abs(denominator) > 1e-12) & (t > 1e-6) & (t < limit[:, None]) & (s >= 0) & (s <= 1)
-        with np.errstate(divide="ignore", invalid="ignore"):
-            needed = np.where(crossing, camera_z + (self.tops[None, :] - camera_z) / t, -np.inf)
-        return needed.max(axis=1)
+        camera_xy = np.asarray(camera_xy, dtype=np.float64)
+        # Silhouette samples repeat each corner position at many heights: solve each position once.
+        unique, inverse = np.unique(targets, axis=0, return_inverse=True)
+        # Only outline edges inside the box spanned by the camera and the targets can be crossed.
+        low = np.minimum(unique.min(axis=0), camera_xy)
+        high = np.maximum(unique.max(axis=0), camera_xy)
+        near = ((np.minimum(self.starts, self.ends) <= high).all(axis=1)
+                & (np.maximum(self.starts, self.ends) >= low).all(axis=1))
+        if not near.any():
+            return result
+        starts, tops = self.starts[near], self.tops[near]
+        e = self.ends[near] - starts                                     # E x 2
+        w = starts - camera_xy                                           # E x 2
+        cross_we = w[:, 0] * e[:, 1] - w[:, 1] * e[:, 0]
+        solved = np.empty(len(unique))
+        chunk = max(64, 2_000_000 // len(starts))
+        for first in range(0, len(unique), chunk):
+            d = unique[first:first + chunk] - camera_xy                  # K x 2
+            denominator = d[:, None, 0] * e[None, :, 1] - d[:, None, 1] * e[None, :, 0]
+            with np.errstate(divide="ignore", invalid="ignore"):
+                t = cross_we[None, :] / denominator
+                s = (w[None, :, 0] * d[:, None, 1] - w[None, :, 1] * d[:, None, 0]) / denominator
+                limit = 1 - margin / np.maximum(np.linalg.norm(d, axis=1), margin * 2)
+                crossing = (np.abs(denominator) > 1e-12) & (t > 1e-6) & (t < limit[:, None]) & (s >= 0) & (s <= 1)
+                needed = np.where(crossing, camera_z + (tops[None, :] - camera_z) / t, -np.inf)
+            solved[first:first + chunk] = needed.max(axis=1)
+        return solved[inverse.reshape(-1)]
 
 
 def facade_samples(facade, columns, rows):
@@ -242,12 +257,12 @@ def facade_samples(facade, columns, rows):
     return u, z
 
 
-def evaluate(facade: Facade, camera: Camera, obstacles: Obstacles) -> dict | None:
+def evaluate(facade: Facade, camera: Camera, obstacles: Obstacles, max_distance: float = MAX_DISTANCE_M) -> dict | None:
     """Geometric quality of one photograph for one façade, or None when it cannot see it."""
     centre = facade.centre()
     offset = np.array([camera.x, camera.y]) - centre[:2]
     distance = float(np.linalg.norm(offset))
-    if not MIN_DISTANCE_M <= distance <= MAX_DISTANCE_M or offset @ facade.normal <= 0.5:
+    if not MIN_DISTANCE_M <= distance <= max_distance or offset @ facade.normal <= 0.5:
         return None
     incidence = math.degrees(math.acos(min(1.0, offset @ facade.normal / distance)))
     if incidence > MAX_INCIDENCE_DEG:
@@ -395,6 +410,46 @@ def alignment(camera, points, edges, scale):
     return float(edges[y, x].mean())
 
 
+def alignments(camera: Camera, headings, pitches, heights, points, edges, scale, chunk=96) -> np.ndarray:
+    """alignment() for many poses at once: camera with each (heading, pitch, z), vectorised over poses."""
+    headings, pitches, heights = (np.asarray(values, dtype=np.float64) for values in (headings, pitches, heights))
+    result = np.zeros(len(headings))
+    if not len(points):
+        return result
+    points = np.asarray(points, dtype=np.float64)
+    sr, cr = math.sin(camera.roll), math.cos(camera.roll)
+    rows, columns = edges.shape
+    for first in range(0, len(headings), chunk):
+        h, p, z = headings[first:first + chunk], pitches[first:first + chunk], heights[first:first + chunk]
+        sh, ch, sp, cp = np.sin(h), np.cos(h), np.sin(p), np.cos(p)
+        forward = np.stack([sh * cp, ch * cp, sp], axis=1)
+        right = np.stack([ch, -sh, np.zeros_like(h)], axis=1)
+        up = np.cross(right, forward)
+        if camera.roll:
+            right, up = right * cr + up * sr, up * cr - right * sr
+        base = points - (camera.x, camera.y, 0.0)                    # N x 3; z handled per pose
+        f = base @ forward.T - z[None, :] * forward[:, 2][None, :]   # N x C
+        r = base @ right.T - z[None, :] * right[:, 2][None, :]
+        u = base @ up.T - z[None, :] * up[:, 2][None, :]
+        if camera.projection == "equirectangular":
+            px = (np.arctan2(r, f) / (2 * math.pi) + 0.5) * camera.width
+            py = (0.5 - np.arctan2(u, np.hypot(r, f)) / math.pi) * camera.height
+            valid = np.hypot(np.hypot(r, f), u) > 0.5
+        else:
+            focal = max(camera.width, camera.height) / 2 / math.tan(camera.fov / 2)
+            valid = f > 0.3
+            depth = np.where(valid, f, 1.0)
+            px = camera.width / 2 + focal * r / depth
+            py = camera.height / 2 - focal * u / depth
+        valid &= (px >= 0) & (px <= camera.width - 1) & (py >= 0) & (py <= camera.height - 1)
+        x = np.clip((np.where(valid, px, 0) * scale).astype(np.intp), 0, columns - 1)
+        y = np.clip((np.where(valid, py, 0) * scale).astype(np.intp), 0, rows - 1)
+        values = np.where(valid, edges[y, x], 0.0)
+        counts = valid.sum(axis=0)
+        result[first:first + chunk] = np.where(counts >= 60, values.sum(axis=0) / np.maximum(counts, 1), 0.0)
+    return result
+
+
 def refine_pose(camera: Camera, image: Image.Image, outlines, obstacles: Obstacles | None = None):
     """Search heading, pitch and camera height for the pose whose projected building outlines best match
     image edges. Returns (camera, report). The reported pose is kept when no clear optimum exists."""
@@ -423,15 +478,18 @@ def refine_pose(camera: Camera, image: Image.Image, outlines, obstacles: Obstacl
 
     def scan(centre, heading_span, heading_step, pitch_span, pitch_step, heights, absolute):
         sharpness = blurred(edges, per_degree * heading_step * 0.6)
-        results = []
-        for dh in np.arange(-heading_span, heading_span + 1e-6, heading_step):
-            for dp in np.arange(-pitch_span, pitch_span + 1e-6, pitch_step):
-                for height in heights:
-                    candidate = Camera(**{**centre.__dict__, "heading": centre.heading + math.radians(dh),
-                                          "pitch": centre.pitch + math.radians(dp),
-                                          "z": ground + height if absolute else centre.z + height})
-                    results.append((alignment(candidate, points, sharpness, scale), float(dh), candidate))
-        return results
+        grid = [(float(dh), float(dp), height)
+                for dh in np.arange(-heading_span, heading_span + 1e-6, heading_step)
+                for dp in np.arange(-pitch_span, pitch_span + 1e-6, pitch_step)
+                for height in heights]
+        offsets = np.array(grid)
+        values = alignments(centre, centre.heading + np.radians(offsets[:, 0]), centre.pitch + np.radians(offsets[:, 1]),
+                            ground + offsets[:, 2] if absolute else centre.z + offsets[:, 2],
+                            points, sharpness, scale)
+        return [(float(value), dh, Camera(**{**centre.__dict__, "heading": centre.heading + math.radians(dh),
+                                             "pitch": centre.pitch + math.radians(dp),
+                                             "z": ground + height if absolute else centre.z + height}))
+                for value, (dh, dp, height) in zip(values, grid)]
 
     pitch_span, pitch_step = (1.0, 0.5) if tilt else (9.0, 1.5)
     coarse = scan(camera, heading_range, 1.0, pitch_span, pitch_step, (eye - 0.4, eye, eye + 0.6, eye + 1.4), True)
@@ -482,25 +540,42 @@ def bilinear(image: np.ndarray, px, py):
     return top * (1 - fy) + bottom * fy
 
 
-def texture_size(facade: Facade):
-    texel = max(TEXEL_M, facade.length / MAX_TEXTURE_PX, facade.height / MAX_TEXTURE_PX)
+def texture_size(facade: Facade, texel_m: float = TEXEL_M, max_px: int = MAX_TEXTURE_PX):
+    texel = max(texel_m, facade.length / max_px, facade.height / max_px)
     return max(8, int(round(facade.length / texel))), max(8, int(round(facade.height / texel)))
 
 
-def project_facade(facade: Facade, views, obstacles: Obstacles):
-    """Blend the views (camera, RGB array, weight) into an RGBA façade texture.
+SEAM_TEXELS = 6.0
 
-    Each texel takes the photograph with the highest weight that sees it directly; texels no
-    photograph sees stay transparent, so the wall material shows through.
-    Returns (rgba, used) where used counts texels per view.
+
+def seam_weights(best: np.ndarray, seen: np.ndarray, width: float = SEAM_TEXELS) -> np.ndarray:
+    """Per view, 1 where it is the best photograph, fading across seams over about width texels.
+
+    Each texel keeps its best photograph away from seams, so misregistered photographs never
+    ghost over each other; only a narrow band at each seam cross-fades between neighbours."""
+    import cv2
+
+    weights = np.empty(seen.shape, np.float32)
+    for index in range(len(seen)):
+        region = ((best == index) & seen[index]).astype(np.float32)
+        weights[index] = cv2.GaussianBlur(region, (0, 0), width / 2) * seen[index] if region.any() else 0
+    return weights
+
+
+def project_facade(facade: Facade, views, obstacles: Obstacles, *, texel_m: float = TEXEL_M,
+                   max_px: int = MAX_TEXTURE_PX, blend: bool = True):
+    """Combine the views (camera, RGB array, weight) into an RGBA façade texture.
+
+    Each texel takes the best photograph that sees it directly. With blend, every photograph's colours
+    are first matched to the photograph covering most of the façade where they overlap, and seams
+    between photographs cross-fade over a few texels. Texels no photograph sees stay transparent, so the wall
+    material shows through. Returns (rgba, used) where used counts texels per view where it dominates.
     """
-    width, height = texture_size(facade)
+    width, height = texture_size(facade, texel_m, max_px)
     u = facade.start + (np.arange(width) + 0.5) / width * facade.length
     z = facade.top - (np.arange(height) + 0.5) / height * facade.height     # row 0 is the top
     points = facade.point(u[None, :], z[:, None])
-    best = np.zeros((height, width), dtype=np.float32)
-    colour = np.zeros((height, width, 3), dtype=np.float32)
-    used = []
+    scores, colours = [], []
     for camera, pixels, weight in views:
         px, py, valid = camera.project(points)
         lowest = obstacles.lowest_visible(np.array([camera.x, camera.y]), camera.z, points[0, :, :2])
@@ -508,12 +583,37 @@ def project_facade(facade: Facade, views, obstacles: Obstacles):
         rays = points - (camera.x, camera.y, camera.z)
         cosine = np.abs(rays[..., :2] @ facade.normal) / np.maximum(np.linalg.norm(rays, axis=-1), 1e-6)
         score = np.where(valid, weight * (0.25 + cosine), 0).astype(np.float32)
-        take = score > best
-        used.append(int(take.sum()))
-        if take.any():
-            colour[take] = bilinear(pixels, px[take] * pixels.shape[1] / camera.width,
-                                    py[take] * pixels.shape[0] / camera.height)
-            best[take] = score[take]
-    alpha = (best > 0).astype(np.uint8) * 255
+        colour = np.zeros((height, width, 3), dtype=np.float32)
+        if valid.any():
+            colour[valid] = bilinear(pixels, px[valid] * pixels.shape[1] / camera.width,
+                                     py[valid] * pixels.shape[0] / camera.height)
+        scores.append(score)
+        colours.append(colour)
+    if not scores:
+        return np.zeros((height, width, 4), np.uint8), []
+    scores = np.stack(scores)
+    colours = np.stack(colours)
+    seen = scores > 0
+    best = scores.argmax(axis=0)
+    covered = seen.any(axis=0)
+    used = [int(((best == index) & covered).sum()) for index in range(len(views))]
+    if blend and len(views) > 1:
+        reference = int(np.argmax(used))
+        for index in range(len(views)):
+            overlap = seen[index] & seen[reference]
+            if index == reference or overlap.sum() < 200:
+                continue
+            # Per-channel gain from the overlap, limited so a wrong match cannot recolour the façade.
+            gain = (colours[reference][overlap].mean(axis=0) + 1) / (colours[index][overlap].mean(axis=0) + 1)
+            colours[index] *= np.clip(gain, 0.6, 1.6)
+        weights = seam_weights(best, seen)
+        # A texel seen only beside the regions of other photographs keeps its best photograph.
+        lonely = covered & (weights.sum(axis=0) < 1e-6)
+        weights[best[lonely], np.nonzero(lonely)[0], np.nonzero(lonely)[1]] = 1
+        total = weights.sum(axis=0)
+        colour = (weights[..., None] * colours).sum(axis=0) / np.maximum(total, 1e-12)[..., None]
+    else:
+        colour = np.take_along_axis(colours, best[None, :, :, None], axis=0)[0]
+    alpha = covered.astype(np.uint8) * 255
     rgba = np.dstack([np.clip(colour, 0, 255).astype(np.uint8), alpha])
     return rgba, used

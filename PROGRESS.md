@@ -231,3 +231,45 @@
   - Measure on the user's Windows 11 machine with the real 1,400 files.
   - Batch the output-view previews.
 
+## 2026-12-21 — Building workshop, auto generate and faster Texture2LoD3 façades
+
+- Completed:
+  - **Building panel (`workshop.py`):**
+    - Clicking a building opens a dock with two linked orbit previews: **Input · LoD2**, the source surfaces coloured by orientation, and **Output · LoD3 target**, the generated Blender asset with its photo textures.
+    - A summary of the result and inline dropdowns for every generation setting.
+    - Every change is saved to `project.json` (`generation`, `workshop`) and restored when the project opens.
+    - The panel shows job progress and status-aware messages (queued, generating, failed).
+  - **Auto generate:**
+    - When the shown building's job finishes, the next pending building is queued with the same settings and selected.
+    - Order: the building list's order, search and filter, or the nearest pending building.
+    - One building at a time. Buildings with any generation job are skipped, even before the scene reloads.
+    - It respects a paused queue, turns itself off when nothing is left and resumes after reopening.
+  - **Texture2LoD3 façade stage:**
+    - Pose search scores all candidate poses of a scan in one vectorised pass (`alignments`).
+    - Visibility tests solve each silhouette position once and only test outline edges near the ray fan.
+    - Together these take three Stephansplatz buildings from 19.5 s to 6.9 s, with identical accepted poses.
+    - Blending: other photographs are colour-matched to the dominant photograph, and only seams cross-fade (a Gaussian band of about 6 texels). An earlier whole-area weighted blend ghosted misregistered photographs and was rejected.
+    - New per-generation settings, validated and recorded in `facade_photos.json`: candidates per façade, search radius, texel size, largest texture, pose refinement and seam blending.
+    - Job progress reports texturing, camera matching, façade projection and the Blender step.
+  - **Interface:** a visible toggle style for auto generate.
+- Files:
+  - New: `workshop.py`.
+  - Changed: `ui.py`, `viewport.py` (empty-text and control-hint hooks), `facades.py`, `photo_facades.py`, `generation.py`, `jobs.py`, `theme.py`, `README.md`, `TASK.md`.
+  - Tests: `tests/test_facades.py`, `tests/test_desktop.py`.
+- Tests:
+  - All 47 pass, and pyflakes is clean.
+  - New:
+    - batched and single pose scores agree for both projections;
+    - blending matches exposure (error below 0.6× the hard-seam texture) without ghosting away from seams;
+    - façade settings are clamped and carried through `generation_options`;
+    - desktop workshop: preview, saved settings, generate, three-building auto chain, auto-off at the end and settings restored after reopening.
+  - **Manual:** in the app with the real worker and Blender, auto generate produced three buildings in list order with the saved wall colour.
+- Known issues:
+  - Windows, doors and balconies are not modelled as geometry yet (M6). The LoD3 label marks the target, and the caption states what was generated.
+  - People and vehicles in front of walls are still painted onto façades.
+  - Auto generate runs one building at a time, even with several CPU workers.
+- Next:
+  - Occluder masking.
+  - Opening detection for LoD3 geometry (M6).
+  - Optionally run auto generate on several buildings in parallel.
+

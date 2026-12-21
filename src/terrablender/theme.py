@@ -99,6 +99,8 @@ QComboBox QAbstractItemView {{ background: {c['raised']}; border: 1px solid {c['
 QSpinBox::up-button, QDoubleSpinBox::up-button, QSpinBox::down-button, QDoubleSpinBox::down-button {{
     width: 16px; border: 0; background: transparent; }}
 QCheckBox {{ spacing: 7px; }}
+QPushButton#toggle:checked {{ background: {c['accent_soft']}; border-color: {c['accent']}; color: {c['accent_hover']};
+    font-weight: 600; }}
 
 QDockWidget {{ titlebar-close-icon: none; }}
 QDockWidget::title {{ background: {c['panel']}; padding: 7px 10px; border-bottom: 1px solid {c['border']}; }}

@@ -90,16 +90,54 @@ Street imagery keeps each photograph's reported position, heading, capture time,
 
 **Data → Data sources and attribution** lists every source's provider, licence and required attribution, and copies them for reuse. Blue outlines on the area map show the bounds of published raster sources.
 
+### Building workshop
+
+Click a building in either 3D view or in the **Buildings** list to open the **Building** panel (**View → Building**). It shows:
+
+- **Input · LoD2:** the building's source geometry. CityGML buildings show their measured surfaces; other buildings show the footprint extruded to the source height.
+- **Output · LoD3 target:** the generated Blender asset with its photographic façade textures. Below the preview, a summary lists what was generated, for example how many façades are textured and from how many photographs.
+
+Both previews rotate together: drag to rotate, scroll to zoom, middle-drag to pan and double-click to frame the building.
+
+Below the previews are all generation settings:
+
+- stage, missing heights, wall and roof materials and procedural façade details;
+- the façade photograph settings described in the next section.
+
+Every change is saved in the project's `project.json` at once, and the next generation, the generation dialog and the next session use it. **Generate building** queues the shown building.
+
+**Auto generate** continues with the next building as soon as the current one is finished, using the same settings. It works one building at a time. Choose the next building with the dropdown:
+
+- **Next pending in the building list** follows the list's current order, search and status filter.
+- **Nearest pending building** continues with the closest pending building, which works well along a street.
+
+The panel shows which building comes next. Auto generate stops by itself when no pending building is left. It skips buildings that already failed or were generated, and it pauses while the job queue is paused. The setting is saved with the project, so an interrupted run continues when you open the project again.
+
 ### Photographic façades
 
-After downloading street imagery, select buildings and choose **Generate → Regenerate photographic façades…**. You can also set **Façade photos** to *Project street photographs* in the generation dialog. For each building, TerraBlender:
+After downloading street imagery, set **Façade photos** to *Project street photographs* in the Building panel or the generation dialog. You can also select buildings and choose **Generate → Regenerate photographic façades…**. For each building, TerraBlender:
 
 1. Groups the wall faces into façade planes.
-2. Ranks the photographs within 70 m of each façade by coverage, viewing angle, distance and resolution. Views blocked by neighbouring buildings with known heights are excluded.
-3. Refines each photograph's camera. Pitch and roll are measured from the vanishing point of the photograph's vertical lines. Heading and camera height are matched to the building outlines' edges. A refinement is kept only when the match is clearly better than the reported pose and unique. Otherwise the contributor's heading and position are kept. Eave lines are used only for measured (CityGML) heights.
-4. Projects the best photographs onto each façade at up to 4 cm per texel (2,048 px). The material keeps the wall colour wherever no photograph sees the wall.
+2. Ranks the photographs within the search radius of each façade by coverage, viewing angle, distance and resolution. Views blocked by neighbouring buildings with known heights are excluded.
+3. Refines each photograph's camera.
+   - Pitch and roll are measured from the vanishing point of the photograph's vertical lines.
+   - Heading and camera height are matched to the edges of the building outlines.
+   - A refinement is kept only when the match is clearly better than the reported pose and unique. Otherwise the contributor's heading and position are kept.
+   - Eave lines are used only for measured (CityGML) heights.
+4. Projects the best photographs onto each façade. Each texel keeps the best photograph that sees it, so photographs never ghost over each other. With seam blending, colours of the other photographs are matched to the one covering most of the façade, and seams cross-fade over a few texels. The material keeps the wall colour wherever no photograph sees the wall.
 
-Each building version records in `facade_photos.json` the photographs used, their licence and producer, the reported and used camera poses, refinement scores and per-façade coverage. The output view shows the textured façades from the Blender scene. 360° panoramas are supported. Photographs without a heading or field of view are skipped and counted. The projection follows the idea of Texture2LoD3; its code is not included because its licence is not stated.
+| Setting | Options | Default |
+|---|---|---|
+| Candidates | 1–8 photographs per façade | 4 |
+| Search radius | 30–150 m | 70 m |
+| Resolution | 2, 4, 8 or 16 cm per texel | 4 cm |
+| Largest texture | 1,024–8,192 px | 2,048 px |
+| Camera poses | refine from building edges, or use the reported poses | refine |
+| Seams | match colours and blend seams, or best photograph per texel | blend |
+
+The job's progress shows the current step. The pose search scores all candidate poses of a scan at once, which made façade texturing about 2.8 times faster in the reference test.
+
+Each building version records in `facade_photos.json` the photographs used, their licence and producer, the reported and used camera poses, refinement scores, per-façade coverage and the façade settings used. The output view shows the textured façades from the Blender scene. 360° panoramas are supported. Photographs without a heading or field of view are skipped and counted. The projection follows the idea of Texture2LoD3; its code is not included because its licence is not stated.
 
 Projected textures are flat: balconies, statues and anything in front of the wall (people, vehicles, trees) are painted onto the plane. Inaccurate building heights in OpenStreetMap can put roofs or sky into the top of a texture.
 

@@ -73,7 +73,8 @@ def describe_area(bounds) -> tuple[str, float]:
 
 class RegionPicker(QDialog):
     DOWNLOADS = {
-        "download": ("OpenStreetMap buildings", "Queries the public Overpass service for up to 400 km², in 2 km cells"),
+        "download": ("OpenStreetMap buildings", (f"Queries the public Overpass service for up to {OSM_LIMIT_KM2:,} km², in 2 km "
+                                                 "cells; large areas are imported part by part")),
         "elevation": ("Elevation tiles", "Mapzen Terrain Tiles, about 30 m"),
         "orthophoto": ("Orthophoto", "basemap.at aerial imagery, Sentinel-2 cloudless or a custom tile service"),
         "street": ("Street imagery", "Openly licensed Panoramax street-level photographs"),
@@ -252,11 +253,11 @@ class RegionPicker(QDialog):
         large = area > OSM_LIMIT_KM2
         self.auto_osm.setEnabled(not large)
         self.auto_osm.setToolTip(
-            f"Areas larger than {OSM_LIMIT_KM2} km² are saved without OpenStreetMap buildings." if large
+            f"Areas larger than {OSM_LIMIT_KM2:,} km² are saved without OpenStreetMap buildings." if large
             else "Fetches buildings for the whole project area through Overpass. Buildings already imported from "
                  "CityGML or GeoJSON take precedence over overlapping OpenStreetMap footprints.")
         if large and self.intent not in self.DOWNLOADS:
-            self.size_label.setText(text + f" · too large for OpenStreetMap buildings (at most {OSM_LIMIT_KM2} km²)")
+            self.size_label.setText(text + f" · too large for OpenStreetMap buildings (at most {OSM_LIMIT_KM2:,} km²)")
 
     def read_map(self):
         """Take the area drawn on the map, or the visible map when none is drawn."""
@@ -272,6 +273,13 @@ class RegionPicker(QDialog):
             self.bounds = Region(*(field.value() for field in self.fields)).values()
         except ValueError as error:
             self.error.setText(str(error))
+            return
+        area = Region(*self.bounds).area_km2()
+        if action == "download" and area > OSM_LIMIT_KM2:
+            self.error.setText(f"The area is {area:,.0f} km². OpenStreetMap buildings can be downloaded for areas "
+                               f"up to {OSM_LIMIT_KM2:,} km². Draw a smaller area, or import a local extract "
+                               "(for example from Geofabrik) as GeoJSON.")
+            self.bounds = None
             return
         self.action = action
         self.accept()

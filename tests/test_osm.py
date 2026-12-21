@@ -59,8 +59,49 @@ def test_large_area_is_downloaded_in_cached_cells(tmp_path, monkeypatch):
     assert message.startswith("Imported 17 buildings from OpenStreetMap")
     # Cells are cached: a second download makes no requests and gives the same merge.
     assert download_osm(project, region) == merged and len(requests) == 16
-    with pytest.raises(ValueError, match="limited to 400 km²"):
+    with pytest.raises(ValueError, match="up to 2,500 km²"):
         download_osm(project, Region(15.0, 47.0, 16.0, 48.0))
+
+
+def test_large_area_job_imports_part_by_part_and_resumes(tmp_path, monkeypatch):
+    """A 700 km² area (the user's CityGML project) is downloaded and imported in 10 km parts."""
+    from terrablender.jobs import Worker
+
+    project = Project.create(tmp_path / "large")
+    region = Region(16.18, 48.12, 16.56, 48.32)          # about 28 × 22 km, 620 km²
+    assert 400 < region.area_km2() < 2500
+    parts = providers.osm_parts(region)
+    assert len(parts) == 3 * 3
+    requests = overpass(monkeypatch)
+    # The first part fails after its cells were cached: the job fails, and its retry resumes.
+    calls = {"n": 0}
+    original = providers.import_buildings
+
+    def flaky(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            raise OSError("disk briefly unavailable")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr("terrablender.jobs.import_buildings", flaky)
+    project.enqueue("fetch_osm", {"bounds": region.values()})
+    assert Worker(project).run_pending()
+    job = project.jobs()[0]
+    assert job["state"] == "failed"
+    before = len(requests)
+    imported = {row["external_id"] for row in project.buildings()}
+    assert "way/1" in imported and len(imported) > 2
+    project.retry(job["id"])
+    assert Worker(project).run_pending()
+    job = [row for row in project.jobs() if row["state"] == "succeeded"][0]
+    assert "in 9 parts" in job["progress"]
+    # Only the parts that were never downloaded made new requests; finished parts were not re-imported.
+    cells = sum(len(osm_cells(part)) for part in parts)
+    assert len(requests) == cells and len(requests) > before
+    assert calls["n"] == 9 + 1
+    # Every cell's own building plus the one shared building, each once.
+    assert len(project.buildings()) == cells + 1
+    assert project.settings()["crs"]
 
 
 def test_dense_cell_is_split(tmp_path, monkeypatch):

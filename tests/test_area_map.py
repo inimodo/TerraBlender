@@ -107,8 +107,10 @@ def test_picker_syncs_fields_and_explains_the_osm_limit(tmp_path, monkeypatch):
     # Above the Overpass limit the option is disabled and the reason is shown inline, not as an error.
     picker.map.set_bounds([15.0, 47.5, 17.0, 48.5])
     assert not checkbox.isEnabled() and "too large for OpenStreetMap" in picker.size_label.text()
+    picker.submit("download")
+    assert picker.action is None and "up to 2,500 km²" in picker.error.text()
     picker.submit("save")
-    assert picker.bounds == [15.0, 47.5, 17.0, 48.5]
+    assert picker.bounds == [15.0, 47.5, 17.0, 48.5] and picker.action == "save"
 
 
 def test_describe_area():

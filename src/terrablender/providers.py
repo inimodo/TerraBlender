@@ -33,9 +33,14 @@ OVERPASS_ENDPOINT = "https://overpass-api.de/api/interpreter"
 # Public instances tried in order when the main server is unreachable or overloaded.
 OVERPASS_ENDPOINTS = (OVERPASS_ENDPOINT, "https://overpass.kumi.systems/api/interpreter",
                       "https://maps.mail.ru/osm/tools/overpass/api/interpreter")
-OSM_LIMIT_KM2 = 400
-# Larger areas are split into cells of about this size, each one cached Overpass query.
+# Largest project area for OpenStreetMap buildings: about 625 Overpass queries, well within the
+# public servers' fair-use guidance (fewer than 10,000 queries a day) when run one at a time.
+OSM_LIMIT_KM2 = 2500
+# Areas are split into cells of about this size, each one cached Overpass query.
 OSM_CELL_KM = 2.0
+# Large areas are downloaded and imported in parts of about this size, so memory stays bounded and
+# buildings appear part by part; an interrupted download resumes from the cached cells.
+OSM_PART_KM = 10.0
 OSM_PAUSE_S = 1.0
 OSM_ATTEMPTS = 3
 
@@ -257,14 +262,14 @@ def osm_features(document: dict) -> tuple[list[Footprint], int]:
     return results, skipped
 
 
-def osm_cells(region: Region) -> list[Region]:
-    """Split a region into cells of at most about OSM_CELL_KM per side."""
+def osm_cells(region: Region, size_km: float = OSM_CELL_KM) -> list[Region]:
+    """Split a region into cells of at most about ``size_km`` per side."""
     cells = []
     for part in region.parts():
         middle = math.radians((part.south + part.north) / 2)
         width_km = part.width * 111.32 * max(math.cos(middle), 0.01)
         height_km = (part.north - part.south) * 110.57
-        columns, rows = max(1, math.ceil(width_km / OSM_CELL_KM)), max(1, math.ceil(height_km / OSM_CELL_KM))
+        columns, rows = max(1, math.ceil(width_km / size_km)), max(1, math.ceil(height_km / size_km))
         for row in range(rows):
             for column in range(columns):
                 cells.append(Region(part.west + part.width * column / columns,
@@ -324,15 +329,38 @@ class OverpassTooLarge(ValueError):
     """The server could not answer the query within its time or memory limits."""
 
 
-def download_osm(project: Project, region: Region, refresh: bool = False, check_cancel=lambda: None,
-                 progress=lambda message: None) -> Path:
-    """Download OpenStreetMap buildings for a region of up to OSM_LIMIT_KM2.
-
-    Larger regions are fetched as separately cached cells, one request at a time, and merged."""
+def check_osm_area(region: Region) -> None:
     area = region.area_km2()
     if area > OSM_LIMIT_KM2:
-        raise ValueError(f"The area is {area:,.0f} km². OpenStreetMap downloads are limited to "
-                         f"{OSM_LIMIT_KM2} km²; choose a smaller project area.")
+        raise ValueError(f"The area is {area:,.0f} km². OpenStreetMap buildings can be downloaded for areas "
+                         f"up to {OSM_LIMIT_KM2:,} km²; choose a smaller area, or import a local extract "
+                         "(for example from Geofabrik) as GeoJSON.")
+
+
+def osm_part_imported(project: Project, path: Path) -> bool:
+    """Whether this exact Overpass download is already a source of the project."""
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    retained = project.relative(project.file("data/osm") / f"{digest.hexdigest()}{path.suffix.lower()}")
+    with project.connect() as connection:
+        return connection.execute("SELECT 1 FROM sources WHERE path = ?", (retained,)).fetchone() is not None
+
+
+def osm_parts(region: Region) -> list[Region]:
+    """The parts a download is split into: the region itself when it is small."""
+    check_osm_area(region)
+    return osm_cells(region, OSM_PART_KM)
+
+
+def download_osm(project: Project, region: Region, refresh: bool = False, check_cancel=lambda: None,
+                 progress=lambda message: None) -> Path:
+    """Download OpenStreetMap buildings for a region of up to OSM_LIMIT_KM2 into one merged file.
+
+    The region is fetched as separately cached cells, one request at a time, and merged. Large
+    areas should be fetched part by part (see ``osm_parts``)."""
+    check_osm_area(region)
     pending = osm_cells(region)
     if len(pending) == 1:
         try:

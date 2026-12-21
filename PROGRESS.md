@@ -348,3 +348,16 @@
 - Known issues: OpenStreetMap tiles follow the OSMF tile usage policy (light, cached interactive use); heavy use should switch to basemap.at or offline. The map does not support areas across the date line.
 - Next: façade projection for 360° sequences (from the previous entry).
 
+
+## 2026-12-21 — OpenStreetMap downloads for large project areas
+
+- User report: **Download → OpenStreetMap buildings** failed for a 732 km² project area with a raw `ValueError` ("OpenStreetMap downloads are limited to 400 km²"). The download menu queued the job without checking the area; the limit was only enforced when the job ran.
+- Completed:
+  - The limit is raised from 400 to 2,500 km² (about 625 Overpass queries, run one at a time, within the public servers' fair-use guidance).
+  - Areas larger than about 10 × 10 km are downloaded and imported in parts (`osm_parts`). Each part is imported as soon as it is downloaded, so buildings appear while the rest loads and memory stays bounded. The job shows "Part 3 of 9 · Downloading … cell 12 of 25".
+  - A failed or cancelled job resumes on **Retry**: cells are cached, and parts already imported are skipped (matched by the checksum of their merged download). Parts without buildings (water, forest) are skipped rather than failing the job. The project CRS is chosen from the centre of the whole area.
+  - The area dialog refuses an OpenStreetMap download above 2,500 km² inline, suggesting a smaller area or a local GeoJSON extract, so no failing job is queued.
+  - `fetch_osm` has its own job handler (`Worker.fetch_osm`); `import_buildings` is unchanged for files.
+- Files: `providers.py`, `jobs.py`, `region_picker.py`, `README.md`, `tests/test_osm.py`, `tests/test_area_map.py`.
+- Tests: 61 pass, 1 skipped. New: a 620 km² job imported in 9 parts, failing in part 3 and resuming on retry without re-downloading or re-importing finished parts; the dialog refuses an oversized download. Overpass is not reachable from the development container, so a live download of a large area remains to be checked on the user's machine.
+- Known issues: a 700 km² area takes roughly 200 requests (10–20 minutes) on the public servers. For whole cities a local extract (e.g. Geofabrik, converted to GeoJSON) is faster.

@@ -6,6 +6,7 @@ import hashlib
 import json
 import multiprocessing
 import os
+import re
 import threading
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
@@ -16,10 +17,10 @@ from filelock import FileLock, Timeout
 from . import generation
 from .elevation_provider import download_elevation, ATTRIBUTION
 from .generation import Blender, Cancelled
-from .geo import Region
+from .geo import Region, ensure_reference
 from .imagery_provider import download_orthophoto
 from .project import Project, now
-from .providers import download_osm, import_buildings
+from .providers import download_osm, import_buildings, osm_part_imported, osm_parts
 from .street_imagery import download_street_imagery
 from .terrain import detail_limits, import_raster, make_terrain, source_lists
 
@@ -35,6 +36,11 @@ PARALLEL_KINDS = {"generate", "import_buildings"}
 
 def cpu_count() -> int:
     return max(1, os.cpu_count() or 1)
+
+
+def count(pattern: str, message: str) -> int:
+    found = re.search(pattern, message)
+    return int(found.group(1)) if found else 0
 
 
 class Worker:
@@ -68,6 +74,46 @@ class Worker:
             cancelled = connection.execute("SELECT cancel_requested FROM jobs WHERE id = ?", (job_id,)).fetchone()
         if cancelled and cancelled[0]:
             raise Cancelled("Cancelled by the user.")
+
+    def fetch_osm(self, job_id: str, region: Region, refresh: bool, check_cancel) -> str:
+        """Download and import OpenStreetMap buildings, part by part for large areas.
+
+        Each part is imported as soon as it is downloaded, so buildings appear while the rest is
+        fetched. Parts already imported are skipped when an interrupted job is retried."""
+        parts = osm_parts(region)
+        # One project CRS for the whole area, chosen from its centre rather than from the first part.
+        ensure_reference(self.project, *region.center)
+        imported = skipped = duplicates = empty = 0
+        messages = []
+        for index, part in enumerate(parts):
+            label = f"Part {index + 1} of {len(parts)} · " if len(parts) > 1 else ""
+            self.job_progress(job_id, f"{label}Downloading OpenStreetMap buildings")
+            path = download_osm(self.project, part, refresh, check_cancel,
+                                lambda message: self.job_progress(job_id, label + message))
+            check_cancel()
+            if not refresh and osm_part_imported(self.project, path):
+                continue
+            self.job_progress(job_id, f"{label}Importing buildings")
+            try:
+                message = import_buildings(self.project, path, osm=True, region=part, check_cancel=check_cancel)
+            except ValueError as error:
+                # Water, forest or fields: a part of a large area may have no buildings at all.
+                if len(parts) > 1 and ("no usable building" in str(error) or "No valid building" in str(error)):
+                    empty += 1
+                    continue
+                raise
+            messages.append(message)
+            imported += count(r"Imported (\d+) buildings", message)
+            skipped += count(r"Skipped (\d+)", message)
+            duplicates += count(r"(\d+) already present", message) + count(r"All (\d+) buildings are already", message)
+        if len(parts) == 1:
+            return messages[0] if messages else "OpenStreetMap buildings for this area are already imported."
+        summary = f"Imported {imported:,} buildings from OpenStreetMap in {len(parts)} parts. Skipped {skipped:,}."
+        if duplicates:
+            summary += f" {duplicates:,} already present from other sources."
+        if empty:
+            summary += f" {empty} parts had no buildings."
+        return summary
 
     def job_progress(self, job_id: str, message: str) -> None:
         with self.project.connect() as connection:
@@ -180,18 +226,17 @@ class Worker:
             check_cancel()
             blender = Blender(self.project, job_id, check_cancel)
             match job["kind"]:
-                case "import_buildings" | "fetch_osm":
+                case "fetch_osm":
+                    message = self.fetch_osm(job_id, Region(*payload["bounds"]), payload.get("refresh", False),
+                                             check_cancel)
+                    self.finish(job_id, "succeeded", message)
+                case "import_buildings":
                     self.job_progress(job_id, "Reading building data")
-                    osm = job["kind"] == "fetch_osm"
-                    bounds = Region(*payload["bounds"]) if osm else None
-                    path = download_osm(self.project, bounds, payload.get("refresh", False), check_cancel,
-                                        lambda message: self.job_progress(job_id, message)) if osm \
-                        else Path(payload["path"])
-                    message = import_buildings(self.project, path, source_crs=payload.get("crs"),
-                                               licence=payload.get("licence", ""), osm=osm, region=bounds,
+                    message = import_buildings(self.project, Path(payload["path"]), source_crs=payload.get("crs"),
+                                               licence=payload.get("licence", ""),
                                                check_cancel=check_cancel, vertical=payload.get("vertical"),
                                                original_name=payload.get("filename"),
-                                               pool=None if osm or not self.several_imports() else self.process_pool())
+                                               pool=self.process_pool() if self.several_imports() else None)
                     self.finish(job_id, "succeeded", message)
                 case "generate":
                     self.job_progress(job_id, "Generating building asset")

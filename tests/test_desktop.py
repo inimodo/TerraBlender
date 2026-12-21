@@ -9,6 +9,7 @@ from PySide6.QtWidgets import QApplication
 
 from terrablender.project import Project
 from terrablender.providers import import_buildings
+from terrablender.area_map import geographic
 from terrablender.region_picker import RegionPicker
 from terrablender.ui import MainWindow
 
@@ -61,8 +62,8 @@ def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch, software_o
     picker.read_map()
     picker.submit("save")
     assert picker.bounds == [10.99, 47.99, 11.01, 48.01]
-    assert picker.software_map.coordinates(QPointF(picker.software_map.width() / 2,
-                                                  picker.software_map.height() / 2)) == (11.0, 48.0)
+    centre = picker.map.to_map(QPointF(picker.map.width() / 2, picker.map.height() / 2))
+    assert geographic(*centre) == pytest.approx((11.0, 48.0), abs=1e-6)
     window.close()
     app.processEvents()
 
@@ -431,3 +432,46 @@ def test_building_workshop_settings_and_auto_generate(tmp_path, monkeypatch):
     assert reopened.workshop.values()["openings"] == "photos" and reopened.workshop.values()["opening_depth_m"] == 0.3
     assert reopened.workshop.values()["balconies"] == "ai" and reopened.workshop.values()["balcony_depth_m"] == 1.6
     reopened.close()
+
+
+def test_project_files_tab_lists_imported_assets(tmp_path, monkeypatch):
+    from PySide6.QtWidgets import QTreeWidget
+    from terrablender.project_files import collect
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    project = Project.create(tmp_path / "files")
+    source = tmp_path / "blocks.geojson"
+    source.write_text(json.dumps({"type": "FeatureCollection", "features": [
+        {"type": "Feature", "id": f"b{i}", "properties": {"name": f"Block {i}", "height": 9},
+         "geometry": {"type": "Polygon", "coordinates": [[
+             [11 + i * 0.001, 48], [11.0005 + i * 0.001, 48], [11.0005 + i * 0.001, 48.0004],
+             [11 + i * 0.001, 48.0004], [11 + i * 0.001, 48]]]}} for i in range(2)]}), encoding="utf-8")
+    import_buildings(project, source)
+    (project.path / "cache" / "basemap" / "osm").mkdir(parents=True)
+    (project.path / "cache" / "basemap" / "osm" / "tile.png").write_bytes(b"x" * 10)
+
+    groups = {group["name"]: group for group in collect(project)}
+    assert groups["Building data"]["detail"] == "1 file · 2 buildings"
+    geojson = groups["Building data"]["children"][0]
+    assert geojson["name"] == "GeoJSON" and geojson["children"][0]["name"] == "blocks.geojson"
+    assert geojson["children"][0]["size"] == source.stat().st_size
+    assert groups["Caches"]["children"][0]["detail"] == "1 file"
+
+    window = MainWindow(project.path)
+    window.show()
+    assert window.tabifiedDockWidgets(window.buildings_dock) == [window.files_dock]
+    window.files_dock.raise_()
+    tree = window.files_panel.findChild(QTreeWidget, "projectFiles")
+    wait_for(lambda: tree.topLevelItemCount() >= 2 and not window.files_panel.loading)
+    names = [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())]
+    assert names[0] == "Building data" and "Caches" in names
+    window.files_panel.filter.setText("blocks")
+    visible = [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount()) if not tree.topLevelItem(i).isHidden()]
+    assert visible == ["Building data"]
+    wait_for(lambda: len(window.buildings) == 2)
+    identity = next(iter(window.buildings))
+    window.files_panel.building_requested.emit(identity)
+    assert window.selected == {identity}
+    window.close()
+    app.processEvents()

@@ -32,6 +32,8 @@ from .geo import Region, WGS84, local_geometry
 from .heights import vertical_setting
 from .project import JOB_LABELS, Project
 from .providers import OSM_LIMIT_KM2
+from .area_map import DEFAULT_BASEMAP
+from .project_files import ProjectFilesPanel
 from .region_picker import RegionPicker
 from .street_imagery import ATTRIBUTION as STREET_ATTRIBUTION, area_km2
 from .system import background_flags, find_blender
@@ -230,6 +232,11 @@ class MainWindow(QMainWindow):
         self.update_recent_menu()
         self.buildings_dock = self.dock("Buildings", self.inspector(), Qt.DockWidgetArea.RightDockWidgetArea)
         self.jobs_dock = self.dock("Jobs", self.queue_panel(), Qt.DockWidgetArea.BottomDockWidgetArea)
+        self.files_panel = ProjectFilesPanel()
+        self.files_panel.building_requested.connect(self.show_building)
+        self.files_dock = self.dock("Project Files", self.files_panel, Qt.DockWidgetArea.RightDockWidgetArea)
+        self.tabifyDockWidget(self.buildings_dock, self.files_dock)
+        self.buildings_dock.raise_()
         self.workshop = BuildingWorkshop()
         self.workshop.settings_changed.connect(self.save_generation_settings)
         self.workshop.workshop_changed.connect(self.save_workshop_state)
@@ -239,6 +246,7 @@ class MainWindow(QMainWindow):
         self.view_menu.addSeparator()
         self.view_menu.addAction(self.workshop_dock.toggleViewAction())
         self.view_menu.addAction(self.buildings_dock.toggleViewAction())
+        self.view_menu.addAction(self.files_dock.toggleViewAction())
         self.view_menu.addAction(self.jobs_dock.toggleViewAction())
         self.create_status_bar()
         for view in (self.source, self.output):
@@ -538,7 +546,7 @@ class MainWindow(QMainWindow):
 
     def dock(self, title, widget, area):
         dock = QDockWidget(title, self)
-        dock.setObjectName(f"{title.lower()}Dock")
+        dock.setObjectName(f"{title.lower().replace(' ', '_')}Dock")
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
                          | QDockWidget.DockWidgetFeature.DockWidgetClosable
                          | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
@@ -760,6 +768,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Opened {project.path}", 6000)
         self.remember(project)
         self.rebuild_building_list()
+        self.files_panel.set_project(project)
         self.worker_failures.discard(project.path)
         self.refresh()
         if any(job["state"] in {"running", "publishing"} for job in self.jobs.values()):
@@ -789,9 +798,15 @@ class MainWindow(QMainWindow):
             to_geo = Transformer.from_crs(settings["crs"], WGS84, always_xy=True)
             bounds = list(to_geo.transform_bounds(west + x, south + y, east + x, north + y))
         coverage = self.project.state("terrain", {}).get("coverage", [])
-        picker = RegionPicker(bounds, self, coverage=coverage, intent=intent,
-                              auto_osm=settings.get("auto_osm", True))
-        if picker.exec() == QDialog.DialogCode.Accepted:
+        # Projects that already hold buildings (CityGML, GeoJSON) do not download OpenStreetMap ones by default.
+        automatic_default = settings.get("auto_osm", not self.buildings)
+        picker = RegionPicker(bounds, self, coverage=coverage, intent=intent, auto_osm=automatic_default,
+                              project=self.project, basemap=settings.get("area_basemap", DEFAULT_BASEMAP))
+        accepted = picker.exec() == QDialog.DialogCode.Accepted
+        basemap = picker.basemap.currentData()
+        if basemap != settings.get("area_basemap", DEFAULT_BASEMAP):
+            self.guarded(lambda: self.project.mutate_settings(lambda data: data.update(area_basemap=basemap)))
+        if accepted:
             if picker.action == "orthophoto":
                 choice = dialogs.orthophoto_dialog(self, picker.bounds)
                 if choice:
@@ -816,14 +831,10 @@ class MainWindow(QMainWindow):
             else:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
                 automatic = picker.auto_osm.isChecked()
-                if automatic != settings.get("auto_osm", True):
+                if automatic != automatic_default:
                     self.guarded(lambda: self.project.mutate_settings(lambda data: data.update(auto_osm=automatic)))
-                area = Region(*picker.bounds).area_km2()
-                if automatic and area > OSM_LIMIT_KM2:
-                    QMessageBox.warning(self, "OpenStreetMap buildings",
-                                        f"The project area is {area:,.0f} km². OpenStreetMap buildings are downloaded "
-                                        f"for areas up to {OSM_LIMIT_KM2} km². The area was saved without buildings.")
-                elif automatic:
+                # The picker disables the option above the Overpass limit and says so next to it.
+                if automatic and Region(*picker.bounds).area_km2() <= OSM_LIMIT_KM2:
                     self.enqueue("fetch_osm", {"bounds": picker.bounds})
                     self.statusBar().showMessage("Project area saved. Downloading OpenStreetMap buildings.", 6000)
                     return
@@ -1145,6 +1156,10 @@ class MainWindow(QMainWindow):
             scene.bounds[0][i] < self.scene.bounds[0][i] or scene.bounds[1][i] > self.scene.bounds[1][i]
             for i in (0, 1)))
         self.scene = scene
+        if self.files_panel.isVisible():
+            self.files_panel.refresh()
+        else:
+            self.files_panel.stale = True
         self.buildings = {row["id"]: row for row in scene.buildings}
         self.output_by_building = {}
         for mesh in scene.output:
@@ -1220,6 +1235,15 @@ class MainWindow(QMainWindow):
 
     def select_listed(self):
         self.building_list.selectAll()
+
+    def show_building(self, identity):
+        """Select a building chosen in Project Files and switch to the Buildings list."""
+        if identity not in self.buildings:
+            self.statusBar().showMessage("That building is no longer in the project.", 5000)
+            return
+        self.selected = {identity}
+        self.selection_changed()
+        self.buildings_dock.raise_()
 
     def select_in_view(self, identity, extend):
         if not extend:

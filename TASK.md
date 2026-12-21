@@ -59,7 +59,7 @@ Use provider adapters, caching, rate limits and coverage checks. Support finishe
 
 ## Technical stack
 
-- UI: PySide6; MapLibre for area selection; ModernGL or a suitable Qt-compatible 3D renderer for dual viewports.
+- UI: PySide6; a native top-down Qt map of the project's data for area selection (optional cached OpenStreetMap or basemap.at background); ModernGL or a suitable Qt-compatible 3D renderer for dual viewports.
 - GIS: GDAL/Rasterio, GeoPandas, Shapely, PyProj; CityGML conversion as needed.
 - Reconstruction: Texture2LoD3, COLMAP, OpenCV, OpenMVS/MVS-Texturing.
 - Local AI: PyTorch/CUDA; evaluate SAM 2, Grounding DINO, Depth Anything V2, Real-ESRGAN and optional image inpainting. Verify model compatibility, memory needs and licences before enabling.

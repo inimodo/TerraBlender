@@ -329,3 +329,22 @@
   - Elevation tiles and the Panoramax catalogue use the same retries, with a readable error.
 - Files: `tiles.py`, `imagery_provider.py`, `elevation_provider.py`, `street_imagery.py`, `tests/test_imagery.py`.
 - Tests: 55 pass, 1 skipped. New: retry after timeouts and a 503, a persistently failing tile (clear error, only that tile refetched on retry), early stop when offline. Manual: real basemap.at download of 70 tiles in 11 s.
+
+
+## 2026-12-21 — Area map and Project Files tab
+
+- User request: a 2D top-down map in **Choose area** to select the project area, and a "Project Files" tab with a tree of all imported assets. The user also reported an OpenStreetMap error from **Choose area** that "does not make sense".
+- The OpenStreetMap error: saving the area always tried to download OpenStreetMap buildings, also in projects whose buildings came from CityGML. For a large area (e.g. the 1,400-file import) it showed a warning popup that the area was larger than the 400 km² Overpass limit. Fixes:
+  - automatic OpenStreetMap download now defaults to off when the project already holds buildings (the choice is still saved per project);
+  - above 400 km² the option is disabled and the reason is shown inline under the area size instead of a popup.
+- Completed:
+  - New `area_map.py`: native Qt top-down map in Web Mercator. It shows the project's terrain and orthophoto textures, building footprints, raster outlines and street photo positions over Natural Earth land, with an optional background (Project data only (offline), OpenStreetMap, basemap.at map or orthophoto). Tiles download in the background, are cached in `cache/basemap/` and credited on the map. The choice is saved in project settings (`area_basemap`).
+  - Drawing: drag to draw; drag edges, corners or inside to adjust; right- or middle-drag pans; the wheel zooms at the cursor; Delete clears. Live size readout ("520 × 445 m · 0.23 km²"), two-way sync with the W/S/E/N fields, Fit area / Fit project data / Whole world, Use visible map.
+  - Project layers are read in a background thread. With 140,000 footprints (1,400-file test project) the layers take about 6 s in the background; the footprints are pre-rendered into an image there. Drawing switches to per-footprint vectors below 8,000 visible footprints, and the project layers are cached between repaints, so repaints take 2–20 ms (was 1.8 s).
+  - Removed the MapLibre/QtWebEngine map (`map/index.html`, `region.js`, MapLibre JS/CSS and licence). `land.js` stays for the offline background.
+  - New `project_files.py` and a **Project Files** dock tabbed with **Buildings** (also in View). The tree shows: building data by provider (files, building counts, CRS, licence, import date); elevation and orthophoto GeoTIFFs; street imagery catalogues and photographs; generated terrain, building versions (active marked) and the Blender scene; caches; and logs, each with its size. It is read in a background thread and refreshed when the project changes (or when the tab is next shown). Expanded groups and the selection are kept. Filter, double-click to open the folder or select a generated building, and a context menu (Open file, Show in folder, Copy path).
+- Files: new `area_map.py`, `project_files.py`, `tests/test_area_map.py`; rewritten `region_picker.py`; changed `ui.py`, `map/THIRD_PARTY.md`, `README.md`, `TASK.md`, `tests/test_desktop.py`; removed MapLibre files.
+- Tests: 60 pass, 1 skipped. New: project layers in Web Mercator; drawing, resizing, moving, panning and clearing the area by mouse; field and map sync; inline OSM limit; Project Files tree contents, filter, building selection and tab placement. Manual: screenshots on the Stephansplatz and Nordbahnviertel projects (orthophoto, footprints and photos align with OpenStreetMap). A window layout saved before this change still gets the new tab. Project Files reads the 1,400-file project in 0.14 s (warm cache).
+- Known issues: OpenStreetMap tiles follow the OSMF tile usage policy (light, cached interactive use); heavy use should switch to basemap.at or offline. The map does not support areas across the date line.
+- Next: façade projection for 360° sequences (from the previous entry).
+

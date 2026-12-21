@@ -65,7 +65,7 @@ def texture_building(project, building, geometry: dict, footprint, options: dict
 
     # Outlines of this and neighbouring buildings with known heights, for occlusion and pose refinement.
     outlines = [(footprint, options["base_z"], options["base_z"] + options["height"], bool(building["surfaces"]))]
-    for row in project.buildings():
+    for row in project.buildings_near(footprint.bounds, MAX_DISTANCE_M * 1.5):
         if row["id"] == building["id"]:
             continue
         extent = building_extent(row, grid)

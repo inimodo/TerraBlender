@@ -12,14 +12,12 @@ from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
-from shapely import STRtree
-from shapely.geometry import shape
 
 from .gl_view import MeshRenderer, triangle_buffer
-from .geometry import approximate_footprint
-from .heights import building_shift, shifted, terrain_mismatch
+from .heights import MISMATCH_WARNING_M
 from .street_imagery import merge_catalogues, photo_positions
 from .terrain import elevation_at, grid_mesh, read_grid
+from .preview_cache import PreviewCache
 from .geo import Region, WGS84
 from pyproj import Transformer
 
@@ -76,6 +74,42 @@ class DisplayMesh:
         inclination = normals @ np.array([-0.35, -0.45, 0.82]) / np.where(lengths > 0, lengths, 1)
         shade = np.clip(0.74 + 0.30 * inclination, 0.5, 1.0)
         return cls(identity, xyz, faces, colors, shade, triangle_buffer(xyz, faces, colors, shade))
+
+
+class BuildingBatch:
+    """Every source building in one triangle array; owners index the scene's building list."""
+
+    kind = "batch"
+    building_id = None
+    colors = ()
+
+    def __init__(self, ids, triangles, owners):
+        self.ids = list(ids)
+        self.index = {identity: position for position, identity in enumerate(self.ids)}
+        self.triangles = np.ascontiguousarray(triangles, dtype=np.float32)
+        self.owners = np.ascontiguousarray(owners, dtype=np.uint32)
+        self.vertices = self.triangles.reshape(-1, 3)
+        normals = np.cross(self.triangles[:, 1] - self.triangles[:, 0], self.triangles[:, 2] - self.triangles[:, 0])
+        lengths = np.linalg.norm(normals, axis=1)
+        inclination = normals @ np.array([-0.35, -0.45, 0.82], np.float32) / np.where(lengths > 0, lengths, 1)
+        self.shade = np.clip(0.74 + 0.30 * inclination, 0.5, 1.0).astype(np.float32)
+        self.centres = self.triangles.mean(axis=1)
+
+    @classmethod
+    def create(cls, ids, triangles, owners):
+        return cls(ids, triangles, owners)
+
+    def state_colors(self, statuses, selected, status_colors) -> np.ndarray:
+        """RGBA per building: status colour, alpha 255 when selected."""
+        palette = {name: tuple(bytes.fromhex(color[1:])) for name, color in status_colors.items()}
+        pending = palette["Pending"]
+        rgba = np.empty((len(self.ids), 4), np.uint8)
+        rgba[:, :3] = [palette.get(statuses.get(identity), pending) for identity in self.ids]
+        rgba[:, 3] = 0
+        chosen = [self.index[identity] for identity in selected if identity in self.index]
+        if chosen:
+            rgba[chosen, 3] = 255
+        return rgba
 
 
 @dataclass
@@ -236,7 +270,6 @@ class SceneSnapshot:
     output: list
     warnings: list[str]
     bounds: tuple | None
-    spatial_index: STRtree
     terrain_info: dict | None = None
     height_mismatch: dict | None = None
     photos: list | None = None
@@ -304,14 +337,19 @@ class SceneLoader:
 
     def __init__(self):
         self.cache = {}
+        self.previews = PreviewCache()
 
-    def read(self, project) -> SceneSnapshot:
-        buildings = project.buildings()
+    def close(self):
+        self.previews.close()
+
+    def read(self, project, progress=None) -> SceneSnapshot:
+        buildings = project.building_summaries()
         source, output, warnings = [], [], []
         keep = set()
         grid = None
         terrain_info = None
         terrain = project.state("terrain")
+        directory = None
         if terrain:
             directory = project.file(terrain["path"])
             grid_key = directory, "grid"
@@ -331,48 +369,48 @@ class SceneLoader:
                 "vertices": sum(len(mesh.vertices) for mesh in self.cache[key]),
                 "spacing": min(min(spacing) for spacing in spacings) if spacings else None,
             }
-        mismatch_key = terrain["path"] if terrain else None, tuple(
-            (row["id"], row["source_id"]) for row in buildings if row["surfaces"])
-        keep.add(("mismatch", mismatch_key))
-        if ("mismatch", mismatch_key) not in self.cache:
-            self.cache[("mismatch", mismatch_key)] = terrain_mismatch(buildings, grid) if grid else None
-        mismatch = self.cache[("mismatch", mismatch_key)]
+        for building in buildings:
+            building["display_status"] = building_status(building)
+        # All source buildings as one batch, built in parallel and cached in the project.
+        batch_key = ("batch", tuple((row["id"], row["source_id"]) for row in buildings),
+                     str(directory) if directory else None)
+        keep.add(batch_key)
+        if batch_key not in self.cache:
+            triangles, owners, samples, problems = self.previews.load(project, buildings, directory, progress)
+            mismatch = None
+            if samples:
+                samples.sort()
+                median = samples[len(samples) // 2]
+                if abs(median) >= MISMATCH_WARNING_M:
+                    mismatch = {"median": median, "count": len(samples)}
+            batch = BuildingBatch.create([row["id"] for row in buildings], triangles, owners) if len(owners) else None
+            self.cache[batch_key] = batch, mismatch, problems
+        batch, mismatch, problems = self.cache[batch_key]
+        warnings.extend(problems[:5])
+        if batch is not None:
+            source.append(batch)
         for building in buildings:
             identity = building["id"]
-            building["display_status"] = building_status(building)
-            key = project.path, identity, building["source_id"], terrain["path"] if terrain else None
+            if not building["asset_path"]:
+                continue
+            asset = project.file(building["asset_path"])
+            key = asset, "output"
             keep.add(key)
             try:
                 if key not in self.cache:
-                    footprint = shape(json.loads(building["footprint"]))
-                    sample = footprint.representative_point()
-                    base_z = elevation_at(sample.x, sample.y, grid)
-                    shift, _ = building_shift(building, grid)
-                    if shift:
-                        building = {**building, "surfaces": json.dumps(shifted(json.loads(building["surfaces"]), shift))}
-                    data = approximate_footprint(building, base_z if base_z is not None else 0.0).data()
-                    if data["faces"]:
-                        self.cache[key] = DisplayMesh.create(identity, data, [])
-                if key in self.cache:
-                    source.append(self.cache[key])
-                if building["asset_path"]:
-                    directory = project.file(building["asset_path"])
-                    key = directory, "output"
-                    keep.add(key)
-                    if key not in self.cache:
-                        entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))
-                        if not entries:
-                            raise ValueError("The Blender preview is empty.")
-                        self.cache[key] = [part for mesh in entries for part in preview_meshes(identity, mesh, directory)]
-                    output.extend(self.cache[key])
+                    entries = json.loads((asset / "preview.json").read_text(encoding="utf-8"))
+                    if not entries:
+                        raise ValueError("The Blender preview is empty.")
+                    self.cache[key] = [part for mesh in entries for part in preview_meshes(identity, mesh, asset)]
+                output.extend(self.cache[key])
             except Exception as error:  # One damaged building must not hide the others.
                 logging.warning("Preview of building %s failed: %s", identity, error)
                 building["display_status"] = "Preview unavailable"
                 warnings.append(f"{building['name']} preview unavailable. {error}")
         photos, positions = None, None
         street = project.state("street_imagery")
+        settings = project.settings()
         if street and street.get("catalogues"):
-            settings = project.settings()
             photo_key = ("photos", tuple(street["catalogues"]), json.dumps([settings.get("crs"), settings.get("origin")]),
                          terrain["path"] if terrain else None)
             keep.add(photo_key)
@@ -386,10 +424,9 @@ class SceneLoader:
                 warnings.append(f"Street imagery unavailable. {error}")
         bounds = None
         if source:
-            minima = np.min([mesh.vertices.min(axis=0) for mesh in source], axis=0)
-            maxima = np.max([mesh.vertices.max(axis=0) for mesh in source], axis=0)
+            minima = np.min([mesh.vertices.min(axis=0) for mesh in source if len(mesh.vertices)], axis=0)
+            maxima = np.max([mesh.vertices.max(axis=0) for mesh in source if len(mesh.vertices)], axis=0)
             bounds = tuple(map(float, minima)), tuple(map(float, maxima))
-        settings = project.settings()
         area_key = ("area", json.dumps([settings.get("region"), settings.get("crs"), settings.get("origin")]),
                     terrain["path"] if terrain else None)
         keep.add(area_key)
@@ -409,8 +446,7 @@ class SceneLoader:
             minima = np.minimum(points[:, :2].min(axis=0), bounds[0][:2]) if bounds else points[:, :2].min(axis=0)
             maxima = np.maximum(points[:, :2].max(axis=0), bounds[1][:2]) if bounds else points[:, :2].max(axis=0)
             bounds = (float(minima[0]), float(minima[1]), floor), (float(maxima[0]), float(maxima[1]), ceiling)
-        footprints = STRtree([shape(json.loads(row["footprint"])) for row in buildings])
-        return SceneSnapshot(buildings, source, output, warnings, bounds, footprints, terrain_info, mismatch,
+        return SceneSnapshot(buildings, source, output, warnings, bounds, terrain_info, mismatch,
                              photos, positions, area)
 
 
@@ -459,6 +495,7 @@ class Viewport(QWidget):
         self.renderer = None
         self.software_only = False
         self.layers = {"terrain": True, "buildings": True, "photos": True, "area": True}
+        self.state_version = 0
         self.area = None
         self.photos, self.photo_xyz = [], np.zeros((0, 4))
         self.photo_hits = []
@@ -472,6 +509,7 @@ class Viewport(QWidget):
 
     def set_scene(self, meshes, statuses, bounds):
         self.meshes, self.statuses, self.bounds = meshes, statuses, bounds
+        self.state_version += 1
         self.update()
 
     def set_photos(self, photos, positions):
@@ -499,6 +537,7 @@ class Viewport(QWidget):
 
     def set_selection(self, selected):
         self.selected = set(selected)
+        self.state_version += 1
         self.update()
 
     def set_camera(self, camera):
@@ -551,7 +590,8 @@ class Viewport(QWidget):
                 ratio = self.devicePixelRatioF()
                 width, height = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
                 image = self.renderer.render(meshes, self.camera, width, height,
-                                             self.statuses, self.selected, STATUS_COLORS)
+                                             self.statuses, self.selected, STATUS_COLORS,
+                                             state_version=self.state_version)
                 image.setDevicePixelRatio(ratio)
                 painter.drawImage(0, 0, image)
             except Exception:
@@ -683,9 +723,31 @@ class Viewport(QWidget):
         painter.setPen(QColor(VIEW_COLORS["text"]))
         painter.drawText(QRectF(center.x() - 30, center.y() + 15, 60, 14), Qt.AlignmentFlag.AlignHCenter, "N")
 
+    SOFTWARE_TRIANGLES = 40000
+
+    def software_batch(self, batch, drawings):
+        """The nearest visible batch triangles, enough for the painter fallback to stay interactive."""
+        xs, ys, depths = self.projection(batch.vertices)
+        xs, ys, depths = xs.reshape(-1, 3), ys.reshape(-1, 3), depths.reshape(-1, 3)
+        visible = ((depths > 0.1).all(axis=1) & (xs.max(axis=1) >= 0) & (xs.min(axis=1) <= self.width())
+                   & (ys.max(axis=1) >= 0) & (ys.min(axis=1) <= self.height()))
+        chosen = np.flatnonzero(visible)
+        mean_depth = depths[chosen].mean(axis=1)
+        if len(chosen) > self.SOFTWARE_TRIANGLES:
+            nearest = np.argpartition(mean_depth, self.SOFTWARE_TRIANGLES)[:self.SOFTWARE_TRIANGLES]
+            chosen, mean_depth = chosen[nearest], mean_depth[nearest]
+        for triangle, depth in zip(chosen.tolist(), mean_depth.tolist()):
+            identity = batch.ids[batch.owners[triangle]]
+            color = STATUS_COLORS.get(self.statuses.get(identity), STATUS_COLORS["Pending"])
+            drawings.append((depth, identity, xs[triangle].tolist(), ys[triangle].tolist(), color,
+                             float(batch.shade[triangle])))
+
     def paint_software(self, painter, meshes=None):
         drawings = []
         for mesh in self.meshes if meshes is None else meshes:
+            if mesh.kind == "batch":
+                self.software_batch(mesh, drawings)
+                continue
             mesh = getattr(mesh, "fallback", mesh)
             xs, ys, depths = self.projection(mesh.vertices)
             if np.all(depths <= 0.1) or np.all(xs < 0) or np.all(xs > self.width()) \

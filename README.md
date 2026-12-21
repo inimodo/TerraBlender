@@ -105,6 +105,19 @@ Projected textures are flat: balconies, statues and anything in front of the wal
 
 The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory during camera movement. Systems without a working OpenGL context use the Qt software renderer with a reduced terrain grid. To measure repaint time on your machine, run `python benchmarks/viewport.py --size 2048` in the project environment. Add `--software` to compare the fallback. Use a lower terrain detail on integrated graphics.
 
+### Large projects
+
+TerraBlender is built for projects with thousands of CityGML tiles and hundreds of thousands of buildings:
+
+- **Parallel imports.** When several files are queued, each CPU core parses and reprojects one file in its own process. The project database receives the results one file at a time. Duplicate checks use indexed footprint bounds, so import time per file stays constant as the project grows.
+- **Preview cache.** The first time a project opens, all cores prepare the building previews and save them in `cache/preview`. Later opens read one cached file instead of reading every building's geometry again. The cache is rebuilt automatically for a source when its buildings, terrain or height reference change. You can delete the folder at any time.
+- **One draw call.** The source view draws all buildings of the project in one batch. Selection and status colours change without rebuilding geometry. The building list loads rows only as they scroll into view.
+- **Older projects** are upgraded automatically on first open. This adds the bounds index and takes a few seconds for large projects.
+
+Measured on a 4-core machine without a GPU, using 1,400 CityGML tiles (140,000 buildings, 538 MB):
+- Importing all tiles took 52 s.
+- The first open took 28 s; later opens took about 4 s.
+
 ## Scope and data quality
 
 Footprint generation currently produces flat-roof extrusions. Source heights, estimates from tagged levels, user-authorized fallback heights and procedural façade details carry distinct provenance. CityGML imports use the supplied surfaces where available. Terrain with missing samples retains gaps. The application preserves previously published assets if a job fails and keeps original downloads and imports under `data/`.

@@ -142,6 +142,52 @@ out vec4 pixel;
 void main() { pixel = vec4(id_color, 1.0); }
 """
 
+# Every source building in one draw call; a texture row of 4,096 buildings holds status colour and selection.
+STATE_WIDTH = 4096
+
+BATCH_VERTEX = "#version 330\n" + CAMERA + """
+in vec3 position;
+in float shade;
+in uint owner;
+uniform sampler2D state;
+out vec3 rgb;
+out float chosen;
+void main() {
+    gl_Position = project(position);
+    vec4 value = texelFetch(state, ivec2(int(owner % 4096u), int(owner / 4096u)), 0);
+    rgb = value.rgb * shade;
+    chosen = value.a;
+}
+"""
+
+BATCH_FRAGMENT = """#version 330
+in vec3 rgb;
+in float chosen;
+out vec4 pixel;
+void main() {
+    pixel = vec4(mix(rgb, vec3(1.0, 0.85, 0.45), chosen * 0.6), 1.0);
+}
+"""
+
+BATCH_PICK_VERTEX = "#version 330\n" + CAMERA + """
+in vec3 position;
+in uint owner;
+uniform uint offset;
+flat out uint index;
+void main() {
+    gl_Position = project(position);
+    index = owner + offset;
+}
+"""
+
+BATCH_PICK_FRAGMENT = """#version 330
+flat in uint index;
+out vec4 pixel;
+void main() {
+    pixel = vec4(float(index & 255u), float((index >> 8) & 255u), float((index >> 16) & 255u), 255.0) / 255.0;
+}
+"""
+
 
 class MeshRenderer:
     def __init__(self):
@@ -161,12 +207,31 @@ class MeshRenderer:
             self.terrain = self.ctx.program(vertex_shader=TERRAIN_VERTEX, fragment_shader=TERRAIN_FRAGMENT)
             self.textured = self.ctx.program(vertex_shader=TEXTURED_VERTEX, fragment_shader=TEXTURED_FRAGMENT)
             self.picker = self.ctx.program(vertex_shader=PICK_VERTEX, fragment_shader=PICK_FRAGMENT)
+            self.batch = self.ctx.program(vertex_shader=BATCH_VERTEX, fragment_shader=BATCH_FRAGMENT)
+            self.batch_picker = self.ctx.program(vertex_shader=BATCH_PICK_VERTEX,
+                                                 fragment_shader=BATCH_PICK_FRAGMENT)
 
     def resources(self, mesh):
         key = id(mesh)
         if key in self.meshes:
             return self.meshes[key]
         released = []
+        if getattr(mesh, "kind", "flat") == "batch":
+            count = len(mesh.owners)
+            vertices = np.empty(count * 3, dtype=[("position", "f4", 3), ("shade", "f4"), ("owner", "u4")])
+            vertices["position"] = mesh.triangles.reshape(-1, 3)
+            vertices["shade"] = np.repeat(mesh.shade, 3)
+            vertices["owner"] = np.repeat(mesh.owners, 3)
+            buffer = self.ctx.buffer(vertices.tobytes())
+            vao = self.ctx.vertex_array(self.batch, [(buffer, "3f 1f 1u", "position", "shade", "owner")])
+            pick = self.ctx.vertex_array(self.batch_picker, [(buffer, "3f 4x 1u", "position", "owner")])
+            rows = max(1, -(-len(mesh.ids) // STATE_WIDTH))
+            state = self.ctx.texture((STATE_WIDTH, rows), 4)
+            state.filter = moderngl.NEAREST, moderngl.NEAREST
+            entry = {"vao": vao, "pick": pick, "texture": None, "state": state, "version": None,
+                     "release": [vao, pick, buffer, state]}
+            self.meshes[key] = mesh, entry
+            return mesh, entry
         if getattr(mesh, "kind", "flat") == "textured":
             buffer = self.ctx.buffer(np.ascontiguousarray(mesh.buffer, dtype="f4"))
             vao = self.ctx.vertex_array(self.textured, [(buffer, "3f 3f 2f", "position", "color", "uv")])
@@ -253,7 +318,16 @@ class MeshRenderer:
         # Scale the near plane with the view distance to keep depth precision over large terrain.
         program["near"].value = float(min(25.0, max(0.05, camera.distance * 0.002)))
 
-    def render(self, meshes, camera, width, height, statuses, selected, status_colors):
+    def update_state(self, mesh, entry, statuses, selected, status_colors, version):
+        if version is not None and entry["version"] == version:
+            return
+        rgba = mesh.state_colors(statuses, selected, status_colors)
+        padded = np.zeros((entry["state"].height * STATE_WIDTH, 4), np.uint8)
+        padded[:len(rgba)] = rgba
+        entry["state"].write(padded.tobytes())
+        entry["version"] = version
+
+    def render(self, meshes, camera, width, height, statuses, selected, status_colors, state_version=None):
         with self.ctx:
             self.allocate(width, height)
             self.prune(meshes)
@@ -261,10 +335,16 @@ class MeshRenderer:
             self.fbo.use()
             self.fbo.clear(0.0, 0.0, 0.0, 0.0)
             self.ctx.enable_only(moderngl.DEPTH_TEST)
-            for program in (self.flat, self.terrain, self.textured):
+            for program in (self.flat, self.terrain, self.textured, self.batch):
                 self.set_camera(program, camera, width, height)
             for mesh in meshes:
                 _, entry = self.resources(mesh)
+                if mesh.kind == "batch":
+                    self.update_state(mesh, entry, statuses, selected, status_colors, state_version)
+                    entry["state"].use(1)
+                    self.batch["state"].value = 1
+                    entry["vao"].render()
+                    continue
                 if getattr(mesh, "kind", "flat") == "terrain":
                     self.terrain["textured"].value = entry["texture"] is not None
                     self.terrain["height_range"].value = mesh.height_range
@@ -300,9 +380,15 @@ class MeshRenderer:
             self.pick_fbo.clear(0.0, 0.0, 0.0, 0.0)
             self.ctx.enable_only(moderngl.DEPTH_TEST)
             self.set_camera(self.picker, camera, width, height)
+            self.set_camera(self.batch_picker, camera, width, height)
             self.identities = [None]
             for mesh in meshes:
                 _, entry = self.resources(mesh)
+                if mesh.kind == "batch":
+                    self.batch_picker["offset"].value = len(self.identities)
+                    self.identities.extend(mesh.ids)
+                    entry["pick"].render()
+                    continue
                 identity = mesh.building_id
                 index = len(self.identities) if identity else 0
                 if identity:

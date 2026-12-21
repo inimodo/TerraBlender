@@ -182,3 +182,52 @@
   - The outline is drawn as an overlay, so hills do not hide it.
   - The CityGML visibility problem reported earlier still needs the user's file and log.
 - Next: confirm with the user's data on Windows 11, then continue M5 with occluder masking and multi-view blending.
+
+## 2026-12-21 — Fast loading of large projects (1,400 CityGML files)
+
+- Completed:
+  - **Imports:**
+    - Several queued imports now run in parallel on all CPU cores. Each file is parsed and reprojected in its own process (`prepare_import`, spawn pool), then written to the database serially (`commit_import`).
+    - Duplicate checks query only nearby buildings through indexed footprint bounds (`buildings_near`) instead of loading the whole project for every file.
+    - Each import reuses its coordinate transformer, and the cancel check no longer queries the database per feature.
+  - **Database version 2:** footprint bounds columns, plus indexes on `minx`, source and footprint span. Version 1 projects migrate when opened.
+  - **Preview cache** (`preview_cache.py`):
+    - Building previews are prepared once per source, on all cores, and saved to `cache/preview`. They are merged into one scene file, so a reopen reads a single file.
+    - Building summaries no longer load footprints or surfaces.
+  - **Source view:**
+    - All buildings are drawn as one batch from one vertex buffer.
+    - Status and selection colours come from a state texture, and picking uses owner IDs.
+    - The software fallback draws the nearest 40,000 triangles.
+  - **Interface:**
+    - The building list is a virtual table model with a debounced search.
+    - The jobs table updates incrementally and shows the newest 500 jobs.
+    - The scene reload is throttled while jobs run on very large projects.
+    - Loading progress appears in the status bar.
+  - **Other:** façade neighbours and area selection use the bounds query.
+- Files:
+  - Changed: `project.py`, `providers.py`, `jobs.py`, `viewport.py`, `gl_view.py`, `ui.py`, `photo_facades.py`, `README.md`.
+  - New: `preview_cache.py` and `tests/test_performance.py`.
+  - Updated: `tests/test_desktop.py`.
+- Tests:
+  - All 43 tests passed, and pyflakes is clean.
+  - New tests cover parallel imports with an integrity check, bounds queries, re-import deduplication, v1→v2 migration and preview cache reuse when the summary order changes.
+  - Benchmark on 4 cores with software OpenGL, using 1,400 synthetic CityGML tiles (140,000 buildings, 538 MB):
+
+    | | Before | After |
+    |---|---|---|
+    | Import, 80 files | 25.8 s | 3.1 s |
+    | Import, 1,400 files | — | 52 s, constant time per file, database integrity ok |
+    | First open | — | 28 s |
+    | Later opens | — | 4.3 s |
+    | Search | — | 0.3 s |
+    | Select 11,100 listed buildings | — | 0.5 s |
+
+  - Frames take about 0.3 s with software rendering of 2.2 million triangles; a hardware GPU draws the batch in one call.
+- Known issues:
+  - Output-view previews of generated buildings are still built per building.
+  - Building summaries take about 1 s at 140,000 buildings.
+  - The preview cache uses about 110 MB for 140,000 buildings.
+- Next:
+  - Measure on the user's Windows 11 machine with the real 1,400 files.
+  - Batch the output-view previews.
+

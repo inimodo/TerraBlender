@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
 import re
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -418,8 +420,33 @@ def overpass_cache(project: Project, region: Region) -> Path:
 def import_buildings(project: Project, source: Path, *, source_crs: str | None = None,
                      licence: str = "", osm: bool = False, region: Region | None = None,
                      check_cancel=lambda: None, vertical: dict | None = None,
-                     original_name: str | None = None) -> str:
-    """Import buildings. ``original_name`` keeps IDs stable when a retained copy is re-imported."""
+                     original_name: str | None = None, pool=None) -> str:
+    """Import buildings. ``original_name`` keeps IDs stable when a retained copy is re-imported.
+
+    Parsing and reprojection run in ``pool`` (a process pool) when given, so several files are read on
+    all CPU cores at once; duplicate checks and the database write are serialized."""
+    arguments = (str(project.path), str(source), source_crs, licence, osm, region.values() if region else None,
+                 vertical, original_name)
+    prepared = pool.submit(prepare_import, *arguments).result() if pool else prepare_import(*arguments)
+    check_cancel()
+    with IMPORT_LOCK:
+        return commit_import(project, prepared, osm)
+
+
+IMPORT_LOCK = threading.Lock()
+
+
+@functools.lru_cache(maxsize=32)
+def transformer(source, target) -> Transformer:
+    return Transformer.from_crs(source, target, always_xy=True)
+
+
+def prepare_import(project_path: str, source: str, source_crs: str | None, licence: str, osm: bool,
+                   region_values, vertical: dict | None, original_name: str | None) -> dict:
+    """Read, validate and reproject one building file. Runs in a worker process."""
+    project = Project(project_path)
+    source = Path(source)
+    region = Region(*region_values) if region_values else None
     kind = "citygml" if source.suffix.lower() in {".gml", ".xml", ".citygml"} else "imported"
     provider = "OpenStreetMap" if osm else "CityGML" if kind == "citygml" else "GeoJSON"
     retained, digest = store_input(project, source, "osm" if osm else kind)
@@ -439,10 +466,10 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         lon, lat = region.center
     else:
         west, south, east, north = zip(*(feature.geometry.bounds for feature in features))
-        lon, lat = Transformer.from_crs(horizontal, WGS84, always_xy=True).transform(
+        lon, lat = transformer(horizontal, WGS84).transform(
             (min(west) + max(east)) / 2, (min(south) + max(north)) / 2, errcheck=True)
     settings = ensure_reference(project, lon, lat)
-    projection = Transformer.from_crs(horizontal, settings["crs"], always_xy=True)
+    projection = transformer(horizontal, settings["crs"])
     origin_x, origin_y, origin_z = settings["origin"]
     filename = original_name or source.name
     namespace = "osm" if osm else f"{provider}/{Path(filename).stem}"
@@ -460,9 +487,8 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         recorded = source.with_suffix(".endpoint")
         endpoint = recorded.read_text(encoding="utf-8").strip() if recorded.is_file() else OVERPASS_ENDPOINT
         metadata.update(attribution=OSM_ATTRIBUTION, endpoint=endpoint, region=region.values() if region else None)
-    rows, geometries = [], []
+    rows = []
     for feature in features:
-        check_cancel()
         local = local_geometry(feature.geometry, crs, settings, transformer=projection)
         if local.is_empty or local.area < 0.01:
             skipped += 1
@@ -478,25 +504,38 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
                 for ring in surface["rings"]:
                     xs, ys = projection.transform(*list(zip(*ring))[:2], errcheck=True)
                     zs = [point[2] for point in ring]
-                    rings.append([[x - origin_x, y - origin_y, z - origin_z] for x, y, z in zip(xs, ys, zs)])
+                    rings.append([[round(x - origin_x, 4), round(y - origin_y, 4), round(z - origin_z, 4)]
+                                  for x, y, z in zip(xs, ys, zs)])
                 surfaces.append({"role": surface["role"], "rings": rings})
         rows.append((building_id, feature.external_id, str(name), json.dumps(mapping(local)),
                      json.dumps(feature.properties, ensure_ascii=False), json.dumps(surfaces) if surfaces else None,
-                     height, height_source))
-        geometries.append(local)
+                     height, height_source, *local.bounds))
+    return {"provider": provider, "retained": str(retained), "digest": digest, "metadata": metadata,
+            "filename": filename, "rows": rows, "skipped": skipped}
+
+
+def commit_import(project: Project, prepared: dict, osm: bool) -> str:
+    """Resolve duplicates against buildings already in the project and write the new rows."""
+    rows, filename, provider = prepared["rows"], prepared["filename"], prepared["provider"]
+    skipped = prepared["skipped"]
+    geometries = [shape(json.loads(row[3])) for row in rows]
     duplicates, replaced, kept = 0, [], 0
+    columns = "b.id, b.external_id, b.footprint, b.active_version"
     if rows:
+        bounds = (min(row[8] for row in rows), min(row[9] for row in rows),
+                  max(row[10] for row in rows), max(row[11] for row in rows))
         if osm:
             # Measured or user-supplied buildings take precedence over OpenStreetMap footprints.
-            others = [row for row in project.buildings() if row["provider"] != "OpenStreetMap"]
+            others = project.buildings_near(bounds, 1.0, "s.provider != 'OpenStreetMap'", columns=columns)
             overlap = overlapping(geometries, others)
             duplicates = len(overlap)
             rows = [row for index, row in enumerate(rows) if index not in overlap]
         else:
             # Neighbouring CityGML tiles often both contain the buildings on their shared border.
             ids = {row[0] for row in rows}
-            twins = [row for row in project.buildings() if row["provider"] != "OpenStreetMap"
-                     and row["id"] not in ids and json.loads(row["source_metadata"]).get("filename") != filename]
+            twins = [row for row in project.buildings_near(bounds, 1.0, "s.provider != 'OpenStreetMap'",
+                                                            columns=columns)
+                     if row["id"] not in ids and json.loads(row["source_metadata"]).get("filename") != filename]
             by_external = {}
             for row in twins:
                 by_external.setdefault(row["external_id"], []).append(row)
@@ -507,7 +546,7 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
                     rows[index] = None
             geometries = [geometry for geometry, row in zip(geometries, rows) if row]
             rows = [row for row in rows if row]
-            existing = [row for row in project.buildings() if row["provider"] == "OpenStreetMap"]
+            existing = project.buildings_near(bounds, 1.0, "s.provider = 'OpenStreetMap'", columns=columns)
             matches = overlapping([shape(json.loads(row["footprint"])) for row in existing],
                                   [{"footprint": json.dumps(mapping(geometry))} for geometry in geometries])
             for index in sorted(matches):
@@ -519,16 +558,17 @@ def import_buildings(project: Project, source: Path, *, source_crs: str | None =
         return f"All {duplicates} buildings are already present from other sources."
     if not rows:
         raise ValueError("The selected input contains no usable building footprints.")
-    check_cancel()
     with project.connect() as connection:
-        source_id = register_source(connection, project, retained, digest, "buildings", provider, metadata)
+        source_id = register_source(connection, project, Path(prepared["retained"]), prepared["digest"],
+                                    "buildings", provider, prepared["metadata"])
         connection.executemany("""
             INSERT INTO buildings(id, external_id, name, footprint, properties, surfaces, height,
-                                  height_source, source_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                  height_source, minx, miny, maxx, maxy, source_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name = excluded.name, footprint = excluded.footprint, properties = excluded.properties,
                 surfaces = excluded.surfaces, height = excluded.height, height_source = excluded.height_source,
+                minx = excluded.minx, miny = excluded.miny, maxx = excluded.maxx, maxy = excluded.maxy,
                 source_id = excluded.source_id
         """, [(*row, source_id) for row in rows])
         for building_id in replaced:

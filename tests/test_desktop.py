@@ -42,7 +42,7 @@ def test_desktop_renders_and_selects_buildings(tmp_path, monkeypatch, software_o
     window = MainWindow(project.path)
     window.source.software_only = software_only
     window.show()
-    wait_for(lambda: window.building_list.topLevelItemCount() == 1)
+    wait_for(lambda: window.listed_count() == 1)
     window.source.grab()
     identity = next(iter(window.buildings))
     vertices = window.source.meshes[0].vertices
@@ -173,7 +173,7 @@ def test_height_mismatch_banner_and_alignment(tmp_path, monkeypatch):
     import_buildings(project, citygml(tmp_path / "tile.gml"))
     window = MainWindow(project.path)
     window.show()
-    wait_for(lambda: window.scene is not None and window.building_list.topLevelItemCount() == 3)
+    wait_for(lambda: window.scene is not None and window.listed_count() == 3)
     assert window.notice.isVisible()
     assert "166.0 m below" in window.notice_text.text()
     assert window.terrain_badge.text().startswith("Terrain 1.0")

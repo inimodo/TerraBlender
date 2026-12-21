@@ -27,8 +27,12 @@ CREATE TABLE buildings (
     id TEXT PRIMARY KEY, external_id TEXT NOT NULL, name TEXT NOT NULL,
     source_id TEXT NOT NULL REFERENCES sources(id), footprint TEXT NOT NULL,
     properties TEXT NOT NULL, surfaces TEXT, height REAL, height_source TEXT,
-    active_version TEXT REFERENCES assets(version)
+    active_version TEXT REFERENCES assets(version),
+    minx REAL, miny REAL, maxx REAL, maxy REAL
 );
+CREATE INDEX building_minx ON buildings(minx);
+CREATE INDEX building_source ON buildings(source_id);
+CREATE INDEX building_span ON buildings((maxx - minx));
 CREATE TABLE assets (
     version TEXT PRIMARY KEY, building_id TEXT NOT NULL REFERENCES buildings(id),
     source_id TEXT NOT NULL REFERENCES sources(id), path TEXT NOT NULL,
@@ -48,7 +52,7 @@ CREATE TABLE publication (
     slot INTEGER PRIMARY KEY CHECK (slot = 1), job_id TEXT NOT NULL REFERENCES jobs(id),
     payload TEXT NOT NULL
 );
-PRAGMA user_version = 1;
+PRAGMA user_version = 2;
 """
 
 JOB_LABELS = {
@@ -63,6 +67,24 @@ JOB_LABELS = {
     "assemble": "Assemble Blender scene",
 }
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "interrupted"}
+
+
+DATABASE_VERSION = 2
+
+
+def migrate_bounds(connection: sqlite3.Connection) -> None:
+    """Version 2 stores footprint bounds so imports and area queries avoid reading every building."""
+    from shapely.geometry import shape
+
+    connection.execute("BEGIN IMMEDIATE")
+    for column in ("minx", "miny", "maxx", "maxy"):
+        connection.execute(f"ALTER TABLE buildings ADD COLUMN {column} REAL")
+    rows = connection.execute("SELECT id, footprint FROM buildings").fetchall()
+    connection.executemany("UPDATE buildings SET minx = ?, miny = ?, maxx = ?, maxy = ? WHERE id = ?",
+                           [(*shape(json.loads(row[1])).bounds, row[0]) for row in rows])
+    connection.execute("CREATE INDEX IF NOT EXISTS building_minx ON buildings(minx)")
+    connection.execute("CREATE INDEX IF NOT EXISTS building_source ON buildings(source_id)")
+    connection.execute(f"PRAGMA user_version = {DATABASE_VERSION}")
 
 
 def now() -> str:
@@ -135,8 +157,12 @@ class Project:
         if project.settings().get("version") != 1:
             raise ValueError("This project uses an unsupported format version.")
         with project.connect() as connection:
-            if connection.execute("PRAGMA user_version").fetchone()[0] != 1:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version not in (1, DATABASE_VERSION):
                 raise ValueError("This project uses an unsupported database version.")
+            if version == 1:
+                migrate_bounds(connection)
+            connection.execute("CREATE INDEX IF NOT EXISTS building_span ON buildings((maxx - minx))")
         return project
 
     @contextmanager
@@ -199,21 +225,51 @@ class Project:
             ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1
         """)
 
-    def buildings(self) -> list[dict]:
+    BUILDING_QUERY = """
+        SELECT {columns}, a.path AS asset_path, a.settings AS asset_settings,
+               a.source_id AS asset_source, j.state AS job_state,
+               j.error AS job_error, s.provider, s.metadata AS source_metadata
+        FROM buildings b
+        JOIN sources s ON s.id = b.source_id
+        LEFT JOIN assets a ON a.version = b.active_version
+        LEFT JOIN (SELECT building_id, MAX(rowid) AS latest FROM jobs
+                   WHERE building_id IS NOT NULL GROUP BY building_id) l ON l.building_id = b.id
+        LEFT JOIN jobs j ON j.rowid = l.latest
+        {where}
+        ORDER BY b.name, b.id
+    """
+    SUMMARY_COLUMNS = ("b.id, b.external_id, b.name, b.source_id, b.properties, b.height, b.height_source, "
+                       "b.active_version, b.minx, b.miny, b.maxx, b.maxy, "
+                       "b.surfaces IS NOT NULL AS has_surfaces")
+
+    def buildings(self, where: str = "", parameters=(), columns: str = "b.*") -> list[dict]:
+        """Full building rows, including footprints and measured surfaces."""
         with self.connect() as connection:
-            rows = connection.execute("""
-                SELECT b.*, a.path AS asset_path, a.settings AS asset_settings,
-                       a.source_id AS asset_source, j.state AS job_state,
-                       j.error AS job_error, s.provider, s.metadata AS source_metadata
-                FROM buildings b
-                JOIN sources s ON s.id = b.source_id
-                LEFT JOIN assets a ON a.version = b.active_version
-                LEFT JOIN jobs j ON j.id = (
-                    SELECT id FROM jobs WHERE building_id = b.id ORDER BY rowid DESC LIMIT 1
-                )
-                ORDER BY b.name, b.id
-            """).fetchall()
+            rows = connection.execute(self.BUILDING_QUERY.format(columns=columns, where=where),
+                                      parameters).fetchall()
         return [dict(row) for row in rows]
+
+    def building_summaries(self) -> list[dict]:
+        """Every building without its geometry, for lists, statuses and the scene index."""
+        with self.connect() as connection:
+            rows = connection.execute(self.BUILDING_QUERY.format(columns=self.SUMMARY_COLUMNS, where=""))
+            return [dict(row) for row in rows]
+
+    def building(self, building_id: str) -> dict | None:
+        rows = self.buildings("WHERE b.id = ?", (building_id,))
+        return rows[0] if rows else None
+
+    def buildings_near(self, bounds, margin: float = 0.0, where: str = "", parameters=(),
+                       columns: str = "b.*") -> list[dict]:
+        """Full rows of buildings whose footprint bounds intersect bounds expanded by margin (project metres)."""
+        west, south, east, north = bounds
+        west, south, east, north = west - margin, south - margin, east + margin, north + margin
+        with self.connect() as connection:
+            # The expression index answers this without reading the building rows.
+            span = connection.execute("SELECT MAX(maxx - minx) FROM buildings").fetchone()[0] or 0.0
+        clause = ("WHERE b.minx BETWEEN ? AND ? AND b.maxx >= ? AND b.miny <= ? AND b.maxy >= ?"
+                  + (f" AND ({where})" if where else ""))
+        return self.buildings(clause, (west - span, east, west, north, south, *parameters), columns)
 
     def enqueue(self, kind: str, payload: dict, building_ids: list[str] | None = None) -> list[str]:
         if kind not in JOB_LABELS:

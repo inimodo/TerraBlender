@@ -7,17 +7,19 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from PySide6.QtCore import (
-    QObject, QRunnable, QSettings, QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl, Signal,
+    QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QObject, QRunnable, QSettings,
+    QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
 from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
     QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolBar,
-    QToolButton, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
+    QToolButton, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 import numpy as np
 from pyproj import Transformer
@@ -88,16 +90,82 @@ def natural_key(text):
             for part in re.split(r"(\d+)", text) if part]
 
 
-class BuildingItem(QTreeWidgetItem):
-    """Sort "Building 2" before "Building 10"."""
+class BuildingModel(QAbstractTableModel):
+    """The building list as a virtual model: only visible rows are drawn, so 100,000+ buildings stay fast."""
 
-    def __lt__(self, other):
-        column = self.treeWidget().sortColumn() if self.treeWidget() else 0
-        return natural_key(self.text(column)) < natural_key(other.text(column))
+    HEADERS = ("Building", "Status")
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.rows: list[dict] = []
+        self.position: dict[str, int] = {}
+        self.search_text: dict[str, str] = {}
+        self.sort_keys: dict[str, list] = {}
+        self.sort_column, self.sort_order = 0, Qt.SortOrder.AscendingOrder
+
+    def rowCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):
+        return 0 if parent.isValid() else 2
+
+    def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
+        if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
+            return self.HEADERS[section]
+        return None
+
+    def data(self, index, role=Qt.ItemDataRole.DisplayRole):
+        if not index.isValid():
+            return None
+        row = self.rows[index.row()]
+        if role == Qt.ItemDataRole.DisplayRole:
+            return row["name"] if index.column() == 0 else row["display_status"]
+        if role == Qt.ItemDataRole.UserRole:
+            return row["id"]
+        if role == Qt.ItemDataRole.DecorationRole and index.column() == 1:
+            return dot(STATUS_COLORS[row["display_status"]])
+        if role == Qt.ItemDataRole.ToolTipRole and index.column() == 0:
+            return f"{row['provider']} / {row['external_id']}"
+        return None
+
+    def text_of(self, row):
+        identity = row["id"]
+        if identity not in self.search_text:
+            properties = json.loads(row["properties"]) if row["properties"] else {}
+            street = str(properties.get("addr:street") or properties.get("street") or "")
+            self.search_text[identity] = f"{row['name']} {street} {row['external_id']}".casefold()
+        return self.search_text[identity]
+
+    def set_rows(self, buildings, query="", status=None):
+        self.beginResetModel()
+        rows = [row for row in buildings if (not status or row["display_status"] == status)
+                and (not query or query in self.text_of(row))]
+        self.rows = rows
+        self.order_rows()
+        self.endResetModel()
+
+    def order_rows(self):
+        if self.sort_column == 0:
+            def key(row):
+                if row["id"] not in self.sort_keys:
+                    self.sort_keys[row["id"]] = natural_key(row["name"])
+                return self.sort_keys[row["id"]]
+        else:
+            def key(row):
+                return row["display_status"]
+        self.rows.sort(key=key, reverse=self.sort_order == Qt.SortOrder.DescendingOrder)
+        self.position = {row["id"]: index for index, row in enumerate(self.rows)}
+
+    def sort(self, column, order=Qt.SortOrder.AscendingOrder):
+        self.layoutAboutToBeChanged.emit()
+        self.sort_column, self.sort_order = column, order
+        self.order_rows()
+        self.layoutChanged.emit()
 
 
 class SceneSignals(QObject):
     ready = Signal(object, object, object)
+    progress = Signal(str)
 
 
 class LoadScene(QRunnable):
@@ -109,7 +177,7 @@ class LoadScene(QRunnable):
 
     def run(self):
         try:
-            result = self.loader.read(self.project), None
+            result = self.loader.read(self.project, self.signals.progress.emit), None
         except Exception as error:
             result = None, str(error)
         try:
@@ -141,6 +209,8 @@ class MainWindow(QMainWindow):
         self.scene_loader = SceneLoader()
         self.scene_signals = SceneSignals(self)
         self.scene_signals.ready.connect(self.scene_loaded)
+        self.scene_signals.progress.connect(lambda message: self.statusBar().showMessage(message))
+        self.last_scene_load = 0.0
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(1)
 
@@ -475,7 +545,12 @@ class MainWindow(QMainWindow):
         self.search.setPlaceholderText("Search name, street or ID")
         self.search.addAction(icon("search"), QLineEdit.ActionPosition.LeadingPosition)
         self.search.setClearButtonEnabled(True)
-        self.search.textChanged.connect(self.rebuild_building_list)
+        # Filter after typing pauses, so each keystroke does not rescan a large project.
+        self.search_timer = QTimer(self)
+        self.search_timer.setSingleShot(True)
+        self.search_timer.setInterval(180)
+        self.search_timer.timeout.connect(self.rebuild_building_list)
+        self.search.textChanged.connect(lambda: self.search_timer.start())
         filters.addWidget(self.search, 1)
         self.status_filter = QComboBox()
         self.status_filter.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
@@ -484,9 +559,10 @@ class MainWindow(QMainWindow):
         self.status_filter.currentIndexChanged.connect(self.rebuild_building_list)
         filters.addWidget(self.status_filter)
         layout.addLayout(filters)
-        self.building_list = QTreeWidget()
+        self.building_model = BuildingModel(self)
+        self.building_list = QTreeView()
+        self.building_list.setModel(self.building_model)
         self.building_list.setAccessibleName("Project buildings")
-        self.building_list.setHeaderLabels(["Building", "Status"])
         self.building_list.setRootIsDecorated(False)
         self.building_list.setUniformRowHeights(True)
         self.building_list.setAlternatingRowColors(True)
@@ -496,7 +572,7 @@ class MainWindow(QMainWindow):
         self.building_list.header().setStretchLastSection(False)
         self.building_list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.building_list.header().setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
-        self.building_list.itemSelectionChanged.connect(self.select_from_list)
+        self.building_list.selectionModel().selectionChanged.connect(self.select_from_list)
         layout.addWidget(self.building_list, 3)
         row = QHBoxLayout()
         self.list_summary = label("", "faint")
@@ -541,6 +617,7 @@ class MainWindow(QMainWindow):
             header.addWidget(control)
         layout.addLayout(header)
         self.queue = QTableWidget(0, 6)
+        self.job_rows = []
         self.queue.setHorizontalHeaderLabels(["Job", "Building", "Status", "Progress", "Device", "Started"])
         self.queue.setAlternatingRowColors(True)
         self.queue.setShowGrid(False)
@@ -594,6 +671,7 @@ class MainWindow(QMainWindow):
         self.preferences.setValue("window/state", self.saveState())
         for view in (self.source, self.output):
             view.release_flight()
+        self.scene_loader.close()
         super().closeEvent(event)
 
     # --------------------------------------------------------------- projects
@@ -713,8 +791,9 @@ class MainWindow(QMainWindow):
             elif picker.action == "select" and self.buildings and settings["crs"]:
                 region = Region(*picker.bounds)
                 areas = unary_union([local_geometry(box(*part.values()), WGS84, settings) for part in region.parts()])
-                self.selected = {self.scene.buildings[index]["id"]
-                                 for index in self.scene.spatial_index.query(areas, predicate="intersects")}
+                candidates = self.project.buildings_near(areas.bounds, columns="b.id, b.footprint")
+                self.selected = {row["id"] for row in candidates
+                                 if row["id"] in self.buildings and shape(json.loads(row["footprint"])).intersects(areas)}
                 self.selection_changed()
             else:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
@@ -767,7 +846,7 @@ class MainWindow(QMainWindow):
         return True
 
     def citygml_sources(self):
-        source_ids = {row["source_id"] for row in self.buildings.values() if row["surfaces"]}
+        source_ids = {row["source_id"] for row in self.buildings.values() if row["has_surfaces"]}
         if not self.project or not source_ids:
             return []
         with self.project.connect() as connection:
@@ -884,8 +963,12 @@ class MainWindow(QMainWindow):
             self.job_signature = rows
             self.show_jobs(rows)
         revision = (self.project.path, self.project.revision())
-        if revision != self.scene_revision and self.scene_task is None:
+        # While imports keep changing a large project, reload at most every few seconds.
+        busy = len(self.buildings) > 20000 and any(row["state"] == "running" for row in rows)
+        due = not busy or time.monotonic() - self.last_scene_load > 4.0
+        if revision != self.scene_revision and self.scene_task is None and due:
             self.scene_revision = revision
+            self.last_scene_load = time.monotonic()
             self.scene_task = LoadScene(self.project, revision, self.scene_loader, self.scene_signals)
             self.thread_pool.start(self.scene_task)
 
@@ -938,7 +1021,7 @@ class MainWindow(QMainWindow):
             self.notice.show()
         elif not mismatch:
             self.notice.hide()
-        self.heights_action.setEnabled(any(row["surfaces"] for row in scene.buildings))
+        self.heights_action.setEnabled(any(row["has_surfaces"] for row in scene.buildings))
         if scene.warnings:
             self.statusBar().showMessage(scene.warnings[0], 12000)
         elif settings["crs"]:
@@ -949,32 +1032,20 @@ class MainWindow(QMainWindow):
     def rebuild_building_list(self):
         query = self.search.text().casefold().strip()
         wanted = self.status_filter.currentText() if self.status_filter.currentIndex() > 0 else None
-        shown = 0
-        with QSignalBlocker(self.building_list):
-            self.building_list.setSortingEnabled(False)
-            self.building_list.clear()
-            for identity, row in self.buildings.items():
-                properties = json.loads(row["properties"])
-                street = str(properties.get("addr:street") or properties.get("street") or "")
-                status = row["display_status"]
-                if query and query not in f"{row['name']} {street} {row['external_id']}".casefold():
-                    continue
-                if wanted and status != wanted:
-                    continue
-                item = BuildingItem([row["name"], status])
-                item.setData(0, Qt.ItemDataRole.UserRole, identity)
-                item.setIcon(1, dot(STATUS_COLORS[status]))
-                item.setToolTip(0, f"{row['provider']} / {row['external_id']}" + (f"\n{street}" if street else ""))
-                self.building_list.addTopLevelItem(item)
-                item.setSelected(identity in self.selected)
-                shown += 1
-            self.building_list.setSortingEnabled(True)
-        total = len(self.buildings)
-        self.list_summary.setText(f"{shown} of {total} shown" if shown != total else f"{total} buildings" if total else "")
-        self.selection_changed(update_list=False)
+        with QSignalBlocker(self.building_list.selectionModel()):
+            self.building_model.set_rows(self.buildings.values(), query, wanted)
+        shown, total = self.building_model.rowCount(), len(self.buildings)
+        self.list_summary.setText(f"{shown:,} of {total:,} shown" if shown != total
+                                  else f"{total:,} buildings" if total else "")
+        self.selection_changed(update_list=True)
 
-    def select_from_list(self):
-        self.selected = {item.data(0, Qt.ItemDataRole.UserRole) for item in self.building_list.selectedItems()}
+    def listed_count(self):
+        return self.building_model.rowCount()
+
+    def select_from_list(self, *args):
+        model = self.building_model
+        self.selected = {model.rows[index.row()]["id"]
+                         for index in self.building_list.selectionModel().selectedRows()}
         self.selection_changed(update_list=False)
 
     def select_listed(self):
@@ -989,10 +1060,21 @@ class MainWindow(QMainWindow):
 
     def selection_changed(self, update_list=True):
         if update_list:
-            with QSignalBlocker(self.building_list):
-                for index in range(self.building_list.topLevelItemCount()):
-                    item = self.building_list.topLevelItem(index)
-                    item.setSelected(item.data(0, Qt.ItemDataRole.UserRole) in self.selected)
+            model = self.building_model
+            rows = sorted(model.position[identity] for identity in self.selected if identity in model.position)
+            selection = QItemSelection()
+            start = previous = None
+            for row in rows + [None]:
+                if row is not None and previous is not None and row == previous + 1:
+                    previous = row
+                    continue
+                if start is not None:
+                    selection.select(model.index(start, 0), model.index(previous, 1))
+                start = previous = row
+            selection_model = self.building_list.selectionModel()
+            with QSignalBlocker(selection_model):
+                selection_model.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
+            self.building_list.viewport().update()
         for view in (self.source, self.output):
             view.set_selection(self.selected)
         self.show_properties()
@@ -1014,7 +1096,7 @@ class MainWindow(QMainWindow):
                 rows.append(("Street photos", f"{nearby} within {PHOTO_RADIUS_M:g} m" if nearby
                              else f"None within {PHOTO_RADIUS_M:g} m"))
             vertical = vertical_setting(metadata)
-            if row["surfaces"] and vertical["mode"] != "source":
+            if row["has_surfaces"] and vertical["mode"] != "source":
                 rows.append(("Height reference", dialogs.VERTICAL_MODES[vertical["mode"]]
                              + (f" ({vertical['offset']:+.2f} m)" if vertical["mode"] == "offset" else "")))
             if row["height"]:
@@ -1060,17 +1142,26 @@ class MainWindow(QMainWindow):
             self.guarded(lambda: self.project.pause_queue(not self.project.state("queue_paused", False)))
             self.refresh()
 
+    JOB_ROWS = 500
+
     def show_jobs(self, jobs):
+        """Show the newest jobs; only rows whose text changed are rewritten."""
         current = self.current_job()
         self.jobs = {job["id"]: job for job in jobs}
+        shown = jobs[:self.JOB_ROWS]
         with QSignalBlocker(self.queue):
-            self.queue.setRowCount(len(jobs))
-            self.queue.clearSelection()
-            for i, job in enumerate(jobs):
+            if self.queue.rowCount() != len(shown):
+                self.queue.setRowCount(len(shown))
+                self.job_rows = [None] * len(shown)
+            for i, job in enumerate(shown):
                 role = JOB_LABELS.get(job["kind"], job["kind"])
                 started = (job["started"] or job["created"] or "")[11:19]
                 values = (role, job["building_name"] or "—", job["state"].title(),
                           job["error"] or job["progress"], job["device"], started)
+                signature = (job["id"], values)
+                if self.job_rows[i] == signature:
+                    continue
+                self.job_rows[i] = signature
                 for j, value in enumerate(values):
                     item = QTableWidgetItem(value)
                     item.setToolTip(value)
@@ -1080,13 +1171,16 @@ class MainWindow(QMainWindow):
                     if j == 3 and job["error"]:
                         item.setForeground(QColor(COLORS["danger"]))
                     self.queue.setItem(i, j, item)
-                if current and current["id"] == job["id"]:
-                    self.queue.selectRow(i)
+            if current and (row := next((i for i, job in enumerate(shown) if job["id"] == current["id"]), None)) \
+                    is not None and self.queue.currentRow() != row:
+                self.queue.selectRow(row)
         active = sum(job["state"] in {"queued", "running", "publishing"} for job in jobs)
         failed = sum(job["state"] in {"failed", "interrupted"} for job in jobs)
-        parts = [f"{active} active" if active else "Idle", f"{len(jobs)} total"]
+        parts = [f"{active:,} active" if active else "Idle", f"{len(jobs):,} total"]
         if failed:
-            parts.append(f"{failed} failed")
+            parts.append(f"{failed:,} failed")
+        if len(jobs) > len(shown):
+            parts.append(f"newest {len(shown)} listed")
         self.queue_summary.setText(" · ".join(parts))
         self.update_actions()
 
@@ -1141,7 +1235,7 @@ class MainWindow(QMainWindow):
             action.setEnabled(has_project)
         has_terrain = bool(has_project and self.scene and self.scene.terrain_info)
         self.rebuild_terrain_action.setEnabled(has_terrain)
-        self.heights_action.setEnabled(has_project and any(row["surfaces"] for row in self.buildings.values()))
+        self.heights_action.setEnabled(has_project and any(row["has_surfaces"] for row in self.buildings.values()))
         selected = bool(self.selected)
         self.generate_button.setEnabled(selected)
         self.generate_action.setEnabled(selected)
@@ -1184,7 +1278,10 @@ class MainWindow(QMainWindow):
         positions = self.scene.photo_positions if self.scene else None
         if positions is None or not len(positions):
             return None
-        footprint = shape(json.loads(row["footprint"]))
+        full = self.project.buildings("WHERE b.id = ?", (row["id"],), columns="b.id, b.footprint")
+        if not full:
+            return None
+        footprint = shape(json.loads(full[0]["footprint"]))
         candidates = (np.abs(positions[:, 0] - footprint.centroid.x) < 500) & \
                      (np.abs(positions[:, 1] - footprint.centroid.y) < 500)
         return sum(footprint.distance(Point(x, y)) <= PHOTO_RADIUS_M for x, y in positions[candidates, :2])

@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import multiprocessing
+import os
 import threading
 import traceback
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from filelock import FileLock, Timeout
@@ -27,10 +29,39 @@ def file_digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+# Jobs of these kinds run side by side; any other job runs alone.
+PARALLEL_KINDS = {"generate", "import_buildings"}
+
+
+def cpu_count() -> int:
+    return max(1, os.cpu_count() or 1)
+
+
 class Worker:
     def __init__(self, project: Project):
         self.project = project
         self.scene_lock = threading.Lock()
+        self.pool_lock = threading.Lock()
+        self.pool = None
+
+    def several_imports(self) -> bool:
+        """Starting worker processes pays off only when more than one file is waiting."""
+        if self.pool is not None:
+            return True
+        with self.project.connect() as connection:
+            count = connection.execute("SELECT COUNT(*) FROM jobs WHERE kind = 'import_buildings' "
+                                       "AND state IN ('queued', 'running')").fetchone()[0]
+        return count > 1
+
+    def process_pool(self):
+        """Processes for CPU-heavy parsing, sized to the machine and shared by the running jobs."""
+        with self.pool_lock:
+            if self.pool is None:
+                # Fresh interpreters: a forked child would inherit SQLite's lock state from other threads'
+                # open connections, which can corrupt the database. Windows always starts processes this way.
+                self.pool = ProcessPoolExecutor(max_workers=cpu_count(),
+                                                mp_context=multiprocessing.get_context("spawn"))
+            return self.pool
 
     def check_cancel(self, job_id: str) -> None:
         with self.project.connect() as connection:
@@ -159,7 +190,8 @@ class Worker:
                     message = import_buildings(self.project, path, source_crs=payload.get("crs"),
                                                licence=payload.get("licence", ""), osm=osm, region=bounds,
                                                check_cancel=check_cancel, vertical=payload.get("vertical"),
-                                               original_name=payload.get("filename"))
+                                               original_name=payload.get("filename"),
+                                               pool=None if osm or not self.several_imports() else self.process_pool())
                     self.finish(job_id, "succeeded", message)
                 case "generate":
                     self.job_progress(job_id, "Generating building asset")
@@ -258,13 +290,20 @@ class Worker:
                     """, (now(),))
                     if interrupted.rowcount:
                         self.project.touch(connection)
-                self.dispatch()
+                try:
+                    self.dispatch()
+                finally:
+                    if self.pool is not None:
+                        self.pool.shutdown(cancel_futures=True)
+                        self.pool = None
         except Timeout:
             return False
         return True
 
     def dispatch(self):
-        capacity = max(1, min(8, int(self.project.settings()["cpu_workers"])))
+        generation_capacity = max(1, min(8, int(self.project.settings()["cpu_workers"])))
+        # Imports wait on the process pool, so one thread per core keeps every core parsing.
+        capacity = max(generation_capacity, cpu_count())
         with ThreadPoolExecutor(max_workers=capacity) as pool:
             running = {}
             while True:
@@ -277,10 +316,12 @@ class Worker:
                     paused = connection.execute("SELECT value FROM state WHERE key = 'queue_paused'").fetchone()
                     if paused and json.loads(paused[0]):
                         job = None
-                    exclusive = job and job["kind"] != "generate"
-                    same_building = job and any(item["building_id"] == job["building_id"] for item in running.values())
-                    if job and len(running) < capacity and not same_building and (not running or not exclusive) \
-                            and all(item["kind"] == "generate" for item in running.values()):
+                    limit = generation_capacity if job and job["kind"] == "generate" else capacity
+                    same_building = job and job["building_id"] and any(
+                        item["building_id"] == job["building_id"] for item in running.values())
+                    compatible = job and (not running or (job["kind"] in PARALLEL_KINDS and all(
+                        item["kind"] == job["kind"] for item in running.values())))
+                    if job and len(running) < limit and not same_building and compatible:
                         claimed = connection.execute("""
                             UPDATE jobs SET state = 'running', started = ?, progress = 'Starting'
                             WHERE id = ? AND state = 'queued'

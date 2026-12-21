@@ -17,11 +17,17 @@ from shapely.geometry import Polygon, box
 from shapely.geometry.polygon import orient
 from shapely.ops import unary_union
 
-OPENING_DEFAULTS = {"openings": "none", "opening_depth_m": 0.2, "opening_sensitivity": "medium"}
-OPENING_MODES = {"none": "None", "photos": "Detect in façade photographs"}
+OPENING_DEFAULTS = {"openings": "none", "opening_depth_m": 0.2, "opening_sensitivity": "medium",
+                    "opening_device": "auto", "opening_refine": True}
+OPENING_MODES = {"none": "None", "ai": "AI segmentation · GPU or CPU", "photos": "Image analysis · CPU"}
 SENSITIVITY = {"low": 1.35, "medium": 1.0, "high": 0.75}
+AI_THRESHOLD = {"low": 0.35, "medium": 0.27, "high": 0.2}
+MIN_FILL = {"low": 0.6, "medium": 0.5, "high": 0.42}
 METHOD = ("Dark rectangles in projected street photographs, aligned to shared floor heights and columns "
           "(image-analysis estimate)")
+AI_METHOD = ("Windows and doors segmented in projected street photographs by an open-vocabulary detector "
+             "(Grounding DINO){refine}, completed by repeated-window matching and aligned to shared floor "
+             "heights and columns (AI estimate)")
 
 WINDOW_WIDTH_M = (0.45, 3.6)
 WINDOW_HEIGHT_M = (0.8, 3.8)
@@ -69,6 +75,9 @@ def opening_settings(options: dict) -> dict:
     values["opening_depth_m"] = float(min(0.5, max(0.05, values["opening_depth_m"])))
     values["opening_sensitivity"] = (values["opening_sensitivity"] if values["opening_sensitivity"] in SENSITIVITY
                                      else "medium")
+    device = str(values["opening_device"])
+    values["opening_device"] = device if device in {"auto", "cpu"} or device.startswith("cuda:") else "auto"
+    values["opening_refine"] = bool(values["opening_refine"])
     return values
 
 
@@ -197,7 +206,72 @@ def detect_openings(rgba: np.ndarray, facade, sensitivity: str = "medium") -> li
     return regularise(found)
 
 
-def repeated_windows(gray, covered, facade, found, texel, sensitivity, spread):
+def gray_of(rgba):
+    return rgba[..., :3].astype(np.float32) @ np.array([0.299, 0.587, 0.114], np.float32)
+
+
+def openings_from_candidates(rgba: np.ndarray, facade, candidates, sensitivity: str = "medium",
+                             complete: bool = True, rejected: dict | None = None) -> list[Opening]:
+    """Metric openings from AI candidates (texture pixel boxes), with the same plausibility rules as
+    image analysis, completed by repeated-window matching and regularised."""
+    height, width = rgba.shape[:2]
+    texel_u, texel_z = facade.length / width, facade.height / height
+    covered = rgba[..., 3] > 127
+    if covered.mean() < 0.05:
+        return []
+    gray = gray_of(rgba)
+    ring = (max(2, round(0.18 / texel_u)), max(2, round(0.18 / texel_z)))
+    min_fill = MIN_FILL.get(sensitivity, 0.5)
+    rejected = {} if rejected is None else rejected
+
+    def reject(reason):
+        rejected[reason] = rejected.get(reason, 0) + 1
+
+    found = []
+    for candidate in candidates:
+        x0, y0, x1, y1 = candidate.box
+        x0, y0, x1, y1 = max(0, x0), max(0, y0), min(width, x1), min(height, y1)
+        if x1 - x0 < 3 or y1 - y0 < 3:
+            continue
+        left, right = facade.start + x0 * texel_u, facade.start + x1 * texel_u
+        top, bottom = facade.top - y0 * texel_z, facade.top - y1 * texel_z
+        width_m, height_m = right - left, top - bottom
+        grounded = bottom - facade.bottom < GROUND_TOLERANCE_M + 0.15
+        kind = "door" if grounded and candidate.label == "door" else "window"
+        if grounded and kind == "window":
+            kind = "door" if DOOR_WIDTH_M[0] <= width_m <= DOOR_WIDTH_M[1] and height_m >= DOOR_HEIGHT_M[0] else kind
+        widths, heights = (DOOR_WIDTH_M, DOOR_HEIGHT_M) if kind == "door" else (WINDOW_WIDTH_M, WINDOW_HEIGHT_M)
+        if not (widths[0] <= width_m <= widths[1] and heights[0] <= height_m <= heights[1]):
+            reject("size")
+            continue
+        if kind == "window" and (height_m < 0.5 * width_m or bottom - facade.bottom < MIN_SILL_M):
+            reject("shape or sill")
+            continue
+        if top > facade.top - 0.15 or left - facade.start < EDGE_MARGIN_M * 0.6 or facade.end - right < EDGE_MARGIN_M * 0.6:
+            reject("façade edge")
+            continue
+        if candidate.refined and candidate.fill < min_fill:
+            reject("not a compact opening")   # a statue, a sign, a reflection
+            continue
+        # The opening itself must be photographed: a partly empty box may be cut off.
+        if covered[y0:y1, x0:x1].mean() < 0.95:
+            reject("not fully photographed")
+            continue
+        if kind == "door":
+            bottom = facade.bottom
+        contrast = contrast_of(gray, x0, y0, x1 - x0, y1 - y0, ring)
+        score = candidate.score * (min(1.0, candidate.fill / 0.8) if candidate.refined else 1.0)
+        found.append(Opening(facade.index, kind, left, right, bottom, top, round(float(score), 3),
+                             round(contrast, 1)))
+    found = regularise(found)
+    if complete and found:
+        # Template matches must look like the detected windows: a stricter match, but no darkness test.
+        added = repeated_windows(gray, covered, facade, found, (texel_u, texel_z), "low", -1e9, grid=True)
+        found = regularise(found + added)
+    return found
+
+
+def repeated_windows(gray, covered, facade, found, texel, sensitivity, spread, grid=False):
     """Windows of the same appearance as confidently detected ones, found by normalised cross-correlation.
 
     Façades repeat their windows, but photographs show some of them with reflections or bright frames
@@ -267,7 +341,12 @@ def repeated_windows(gray, covered, facade, found, texel, sensitivity, spread):
         # Without a detected window on the row, matches must repeat above the shop-front level.
         repeats = sum(abs(candidate.bottom - other.bottom) < SNAP_M for other in added) >= 3 \
             and candidate.bottom - facade.bottom > 3.0
-        if on_detected_row or repeats:
+        if grid:
+            # Completing a detected grid: the match must share a floor and a column with detections.
+            on_column = any(abs(candidate.left - other.left) < SNAP_M * 0.6 for other in windows)
+            if on_detected_row and on_column:
+                kept.append(candidate)
+        elif on_detected_row or repeats:
             kept.append(candidate)
     return kept
 
@@ -485,10 +564,11 @@ def wall_color(rgba: np.ndarray, facade, openings: list[Opening]) -> str | None:
     return "#%02x%02x%02x" % tuple(int(value) for value in np.median(rgba[..., :3][mask], axis=0))
 
 
-def report(openings: list[Opening], detected: int, facades_searched: int, settings: dict) -> dict:
+def report(openings: list[Opening], detected: int, facades_searched: int, settings: dict,
+           method: str = METHOD, extra: dict | None = None) -> dict:
     windows = sum(opening.kind == "window" for opening in openings)
     doors = len(openings) - windows
-    return {"method": METHOD, "estimate": True, "settings": settings, "facades_searched": facades_searched,
+    return {"method": method, **(extra or {}), "estimate": True, "settings": settings, "facades_searched": facades_searched,
             "detected": detected, "windows": windows, "doors": doors,
             "facades_with_openings": len({opening.facade for opening in openings}),
             "openings": [opening.summary() for opening in openings]}
@@ -497,10 +577,12 @@ def report(openings: list[Opening], detected: int, facades_searched: int, settin
 def summary(data: dict) -> str:
     if not data.get("facades_searched"):
         return data.get("note", "No photographed façades to search")
+    if data.get("fallback"):
+        return summary({**data, "fallback": ""}) + " · AI unavailable, image analysis used"
     windows, doors = data["windows"], data["doors"]
     if not windows and not doors:
         return f"No openings found on {data['facades_searched']} photographed façades"
     return (f"{windows} window{'s' if windows != 1 else ''} and {doors} door{'s' if doors != 1 else ''} "
             f"on {data['facades_with_openings']} façade{'s' if data['facades_with_openings'] != 1 else ''} "
-            "(estimated from photographs)")
+            f"({'AI estimate' if data.get('models') else 'estimated'} from photographs)")
 

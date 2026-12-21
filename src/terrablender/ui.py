@@ -1282,6 +1282,9 @@ class MainWindow(QMainWindow):
                     rows.append(("Façade photos", asset["photo_report"]["summary"]))
                 if asset.get("opening_report"):
                     rows.append(("Openings", asset["opening_report"]["summary"]))
+                    if asset["opening_report"].get("models"):
+                        rows.append(("Opening models", f"{', '.join(asset['opening_report']['models'])} · "
+                                                       f"{asset['opening_report'].get('device', 'CPU')}"))
             if row["job_error"]:
                 rows.append(("Last error", row["job_error"]))
         elif self.selected:

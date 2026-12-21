@@ -12,6 +12,7 @@ from PySide6.QtWidgets import (
 )
 
 from .dialogs import ROOF_COLORS, STAGES, WALL_COLORS, ColorBox, form_layout, note
+from . import segmentation
 from .openings import OPENING_DEFAULTS, OPENING_MODES
 from .photo_facades import PHOTO_DEFAULTS
 from .theme import COLORS, dot, icon
@@ -270,6 +271,17 @@ class BuildingWorkshop(QWidget):
             [("Low · only clear windows", "low"), ("Medium", "medium"), ("High · more windows, more mistakes", "high")],
             g["opening_sensitivity"])
         form.addRow("Sensitivity", self.widgets["opening_sensitivity"])
+        self.widgets["opening_device"] = combo(
+            [(text, key) for key, text in segmentation.DEVICES.items()], g["opening_device"])
+        form.addRow("Run on", self.widgets["opening_device"])
+        self.widgets["opening_refine"] = combo(
+            [("Refine with SAM 2 segmentation", True), ("Detector boxes only · faster", False)], g["opening_refine"])
+        form.addRow("Outlines", self.widgets["opening_refine"])
+        ok, reason = segmentation.installed()
+        self.ai_note = note("" if ok else reason, "faint")
+        self.ai_note.setWordWrap(True)
+        self.ai_available = ok
+        form.addRow(self.ai_note)
         self.widgets["opening_depth_m"] = combo(
             [(f"{depth * 100:g} cm deep", depth) for depth in (0.1, 0.2, 0.3, 0.45)], g["opening_depth_m"])
         form.addRow("Reveal", self.widgets["opening_depth_m"])
@@ -280,7 +292,9 @@ class BuildingWorkshop(QWidget):
         self.hint = note("Photographs are ranked per façade by view angle, distance, occlusion and resolution, "
                          "aligned to building edges and projected onto the walls. Uncovered wall areas keep the "
                          "wall material. Detected windows and doors are cut into photographed walls with reveals, "
-                         "frames, sills and the photographed glass; they are image-analysis estimates. Procedural "
+                         "frames, sills and the photographed glass; they are estimates. AI segmentation (Grounding DINO and "
+                         "SAM 2, run locally) finds many more windows than image analysis; its models are downloaded "
+                         "once into the project. Procedural "
                          "details are only used where no openings were detected.", "faint")
         form.addRow(self.hint)
         splitter.addWidget(scroll)
@@ -378,6 +392,8 @@ class BuildingWorkshop(QWidget):
             visible[key] = photos
         visible["openings"] = photos
         visible["opening_sensitivity"] = visible["opening_depth_m"] = photos and values["openings"] != "none"
+        visible["opening_device"] = visible["opening_refine"] = photos and values["openings"] == "ai"
+        self.form.setRowVisible(self.ai_note, photos and values["openings"] == "ai" and not self.ai_available)
         for key, widget in self.widgets.items():
             self.form.setRowVisible(widget, visible.get(key, True))
         count = f" ({self.photo_count:,} in the project)" if self.photo_count else " (none downloaded)"

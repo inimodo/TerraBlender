@@ -371,7 +371,7 @@ def settings_dialog(parent, settings):
     form.addRow("GPU devices", devices)
     cores = os.cpu_count() or 1
     workers.setToolTip(f"{cores} CPU threads available")
-    form.addRow("", note("Current stages run on the CPU. GPUs serve reconstruction.", "faint"))
+    form.addRow("", note("AI window and door segmentation runs on these GPUs when set to automatic; other stages use the CPU.", "faint"))
 
     form.addRow(section("Terrain"))
     detail = terrain_detail_box(settings.get("terrain_detail"))

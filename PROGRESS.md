@@ -287,3 +287,19 @@
 - Manual: Domherrenhof (Vienna e2e project) generated 40 windows on 2 façades; the close render shows recessed windows with frames and sills on the photo texture. On other Vienna façades the detector is precise on plain plaster, partial on a white building and finds nothing on a façade with sky-reflecting glass.
 - Known issues: low recall on reflective or bright glass, shop fronts and occluded façades; a few false positives on glazed walls and chimneys; no balconies; occluders are still painted onto façades.
 - Next: optional GPU segmentation backend (e.g. SAM 2 with a text-prompted detector) for openings, balconies, occluder masking.
+
+
+## 2026-12-21 — M6: AI window and door segmentation
+
+- Completed:
+  - **`segmentation.py` (new, AI module):** Grounding DINO base (prompt "window. door.") detects openings tile by tile at native 800 px scale with 30 % overlap; boxes cut by inner tile borders are discarded, duplicates merged by NMS, and boxes enclosing two or more others (bays, shop fronts) dropped. SAM 2.1 small segments each box, tightening the outline and measuring fill. Both Apache 2.0, loaded lazily through PyTorch/Transformers, half precision on CUDA, one shared instance per device with a lock, weights cached in `<project>/cache/models` (local files first, download once).
+  - **Device selection:** Automatic (project GPUs alternating, else CPU), CPU only, GPU 0, GPU 1. The job's Device column shows where it ran.
+  - **`openings.py`:** `openings_from_candidates` applies the metric rules (sizes, sill, edges, coverage, SAM fill) and records rejection reasons; template completion for AI results only adds matches on floors *and* columns with detections. New settings `opening_device`, `opening_refine`; modes renamed: AI segmentation, Image analysis.
+  - **Fallback:** without PyTorch/Transformers or models, image analysis runs and the summary and `openings.json` say so (`fallback`), never labelled as AI.
+  - **Report:** `openings.json` names models, licences, device, prompt, proposal count and rejections; properties show models and device. Building panel: Run on, Outlines, install hint.
+  - `pyproject.toml` extra `ai`; `scripts/install_ai.bat` installs CUDA (or CPU) PyTorch into the Windows environment.
+- Results (CPU, 8 real Vienna façade textures from the e2e project): AI segmentation finds nearly all windows on the white Stephansplatz block where image analysis found about half, and removes the image-analysis false positives on the cathedral's glazing; SAM rejected the statue niche that the detector called a door. Domherrenhof end to end: 63 windows (was 40) from 112 proposals (rejected: 10 at façade edges, 8 by size, 2 not compact), about 10 s per façade on CPU.
+- Files: new `segmentation.py`, `scripts/install_ai.bat`; changed `openings.py`, `generation.py`, `workshop.py`, `ui.py`, `dialogs.py`, `pyproject.toml`, `README.md`, `TASK.md`; tests `tests/test_facades.py`.
+- Tests: 52 pass, 1 skipped (real models, opt-in with `TERRABLENDER_MODEL_CACHE`; passes locally on CPU). New: AI generation through a stand-in segmenter (group box rejected, models/licences/device recorded), fallback labelling without PyTorch, tiling/merge/SAM tightening.
+- Known issues: GPU path not run on GPU hardware here (no CUDA device in the development container); speed and VRAM on the 2×16 GB target unmeasured. Arched/Gothic windows above 3.8 m are skipped. Model downloads are per project (≈1.1 GB) by the project-storage rule. Some signs and shop-front panes still pass as windows.
+- Next: measure on the GPUs; balconies; occluder masking (the same detector can find people, vehicles and trees).

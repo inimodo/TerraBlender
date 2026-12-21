@@ -1,5 +1,6 @@
 import json
 import math
+import os
 import shutil
 from pathlib import Path
 
@@ -144,8 +145,42 @@ def test_vertical_vanishing_point_measures_pitch_and_roll():
         assert refinement["accepted"] or pitch < 10
 
 
-@pytest.mark.parametrize("openings", [False, True])
-def test_photographic_facade_generation(tmp_path, openings):
+class FakeSegmenter:
+    """Stands in for Grounding DINO and SAM 2: proposes the dark rectangles of a façade texture, plus a
+    box around a whole group of windows and a low-fill box, which the pipeline must reject."""
+
+    def detect(self, rgb, threshold):
+        import cv2
+
+        from terrablender.segmentation import Candidate, merge
+
+        dark = (rgb.mean(axis=2) < 90).astype(np.uint8)
+        count, _, stats, _ = cv2.connectedComponentsWithStats(dark, connectivity=4)
+        found = [Candidate("window", (int(x), int(y), int(x + w), int(y + h)), 0.6)
+                 for x, y, w, h, area in stats[1:] if w > 5 and h > 5]
+        if len(found) > 2:
+            a, b = found[0].box, found[1].box
+            found.append(Candidate("window", (min(a[0], b[0]) - 2, min(a[1], b[1]) - 2,
+                                              max(a[2], b[2]) + 2, max(a[3], b[3]) + 2), 0.9))
+        return merge(found)
+
+    def refine(self, rgb, candidates):
+        from terrablender.segmentation import tighten
+
+        mask = rgb.mean(axis=2) < 90
+        return [tighten(candidate, mask) for candidate in candidates]
+
+
+@pytest.mark.parametrize("openings", ["none", "photos", "ai", "ai-missing"])
+def test_photographic_facade_generation(tmp_path, monkeypatch, openings):
+    from terrablender import segmentation
+
+    if openings == "ai":
+        monkeypatch.setattr(segmentation, "installed", lambda: (True, ""))
+        monkeypatch.setattr(segmentation, "resolve_device", lambda setting, devices=(): "cpu")
+        monkeypatch.setattr(segmentation, "segmenter", lambda *args, **kwargs: FakeSegmenter())
+    elif openings == "ai-missing":
+        monkeypatch.setattr(segmentation, "installed", lambda: (False, "torch not installed."))
     from pyproj import Transformer
     from shapely.geometry import shape
 
@@ -181,7 +216,7 @@ def test_photographic_facade_generation(tmp_path, openings):
         "projection": "perspective", "pitch": 12.0, "roll": 0.0, "licence": "CC-BY-SA-4.0", "producer": "Tester",
         "image": project.relative(images / "p1-sd.jpg"), "assets": {}}]}))
     project.set_state("street_imagery", {"catalogues": [project.relative(catalogue)]})
-    project.enqueue("generate", {"stage": "photos", "options": {"openings": "photos" if openings else "none"}},
+    project.enqueue("generate", {"stage": "photos", "options": {"openings": openings.removesuffix("-missing")}},
                     [row["id"]])
     assert Worker(project).run_pending()
     [job] = project.jobs()
@@ -203,13 +238,24 @@ def test_photographic_facade_generation(tmp_path, openings):
     assert b"image/png" in (directory / "building.glb").read_bytes()
     scene = SceneLoader().read(project)
     assert any(isinstance(mesh, TexturedMesh) for mesh in scene.output)
-    if not openings:
+    if openings == "none":
         assert "opening_report" not in options
         return
     # LoD3: windows of the photographed façade are cut into the wall with reveals and textured panes.
     detected = json.loads((directory / "openings.json").read_text())
     assert detected["estimate"] and options["opening_report"]["windows"] == detected["windows"] >= 12
-    assert "estimated from photographs" in options["opening_report"]["summary"]
+    summary = options["opening_report"]["summary"]
+    if openings == "ai":
+        # Group boxes are dropped; every model is named with its licence, and the job records its device.
+        assert "AI estimate from photographs" in summary and "(AI estimate)" in detected["method"]
+        assert {model["licence"] for model in detected["models"]} == {"Apache-2.0"}
+        assert detected["device"] == "CPU" and job["device"] == "CPU" and detected["candidates"] >= 12
+    else:
+        assert "estimated from photographs" in summary
+    if openings == "ai-missing":
+        # Without PyTorch the result is labelled as image analysis, never as an AI result.
+        assert "image analysis used" in summary and "torch not installed" in detected["fallback"]
+        assert "models" not in detected
     for opening in detected["openings"]:
         # The block's windows are 1.2 m wide and 1.3 m tall on a 3 m grid (see facade_pattern).
         assert abs(opening["right"] - opening["left"] - 1.2) < 0.25 and abs(opening["top"] - opening["bottom"] - 1.3) < 0.25
@@ -330,3 +376,53 @@ def test_openings_cut_into_synthetic_facade():
     assert all(n[1] < 0 for n in walls)                    # the cut wall still faces outward
     assert cut["roles"].count(f"{role}-reveal") == 4 * len(built)
     assert cut["roles"].count(f"{role}-glass") >= len(built)
+
+
+def test_segmentation_tiles_merge_and_outlines():
+    from terrablender.segmentation import Candidate, merge, tighten, tiles
+
+    # Tiles cover the whole image at native scale with overlap; small images are one tile.
+    assert tiles(700, 500) == [(0, 0, 700, 500)]
+    windows = tiles(2048, 900)
+    covered = np.zeros((900, 2048), bool)
+    for x0, y0, x1, y1 in windows:
+        assert x1 - x0 <= 800 and y1 - y0 <= 900
+        covered[y0:y1, x0:x1] = True
+    assert covered.all()
+
+    # Duplicates from overlapping tiles collapse; a box around a group of windows is dropped.
+    a = Candidate("window", (10, 10, 40, 60), 0.8)
+    b = Candidate("window", (60, 10, 90, 60), 0.7)
+    duplicate = Candidate("window", (11, 11, 41, 61), 0.5)
+    group = Candidate("window", (5, 5, 95, 65), 0.9)
+    assert merge([a, b, duplicate, group]) == [a, b]
+
+    # SAM's mask tightens the outline; a mask that fills little of its box keeps a low fill.
+    mask = np.zeros((100, 100), bool)
+    mask[15:55, 14:36] = True
+    tight = tighten(Candidate("window", (10, 10, 40, 60), 0.8), mask)
+    assert tight.box == (14, 15, 36, 55) and tight.refined and 0.5 < tight.fill < 0.7
+    statue = np.zeros((100, 100), bool)
+    statue[20:50, 22:26] = True
+    assert tighten(Candidate("door", (10, 10, 40, 60), 0.8), statue).fill < 0.2
+
+
+@pytest.mark.skipif(not os.environ.get("TERRABLENDER_MODEL_CACHE"),
+                    reason="set TERRABLENDER_MODEL_CACHE to a folder with (or for) the AI models")
+def test_real_segmentation_models():
+    """Runs Grounding DINO and SAM 2 on a rendered photograph of the test block (slow, downloads models)."""
+    from terrablender.openings import openings_from_candidates
+    from terrablender.segmentation import resolve_device, segmenter
+
+    footprint = box(0, 0, WIDTH, DEPTH)
+    data = extrusion(footprint, 0.0, HEIGHT).data()
+    south = next(facade for facade in extract_facades(data, footprint) if facade.normal @ (0, -1) > 0.99)
+    width, height = texture_size(south)
+    u = south.start + (np.arange(width) + 0.5) / width * south.length
+    z = south.top - (np.arange(height) + 0.5) / height * south.height
+    rgb = facade_pattern(u[None, :], z[:, None]).astype(np.uint8)
+    rgba = np.dstack([rgb, np.full(rgb.shape[:2], 255, np.uint8)])
+    model = segmenter(resolve_device("auto"), Path(os.environ["TERRABLENDER_MODEL_CACHE"]))
+    proposals = model.refine(rgb, model.detect(rgb, 0.2))
+    found = openings_from_candidates(rgba, south, proposals, "high")
+    assert len(found) >= 15

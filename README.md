@@ -146,22 +146,32 @@ The 3D views use OpenGL 3.3 when available and keep geometry in graphics memory 
 
 ### Windows and doors (LoD3)
 
-With façade photographs turned on, set **Openings** to *Detect in façade photographs* in the Building panel. For each rectified façade texture, TerraBlender:
+With façade photographs turned on, choose how **Openings** are found in the Building panel:
 
-1. Finds dark rectangles against the local wall brightness, snaps their edges to the strongest image edges and keeps those with plausible window or door sizes. Openings that reach the ground and are door-sized become doors.
-2. Completes rows by matching a found window against the rest of the façade, verified by contrast and row consistency.
-3. Aligns windows to shared rows and columns and removes overlaps.
-4. Cuts each opening into the wall and adds a recessed reveal, a frame, a pane that keeps the photograph (glass or door material) and a window sill. Reveals and sills take the façade's photographed wall colour.
+- **AI segmentation · GPU or CPU** (recommended): an open-vocabulary detector, [Grounding DINO](https://huggingface.co/IDEA-Research/grounding-dino-base), proposes windows and doors in each rectified façade texture, tile by tile at its native resolution. [SAM 2.1](https://huggingface.co/facebook/sam2.1-hiera-small) then segments every proposal, which tightens the outline and rejects boxes that do not hold a compact opening, such as statues in niches or signs. Both models are Apache 2.0 licensed and run locally.
+- **Image analysis · CPU**: dark rectangles against the local wall brightness, snapped to image edges. It needs no extra packages but misses windows with bright or reflective glass.
+
+Both then apply the same rules: plausible metric window and door sizes, a minimum sill height, a fully photographed opening and distance from the façade edges. Door-sized openings that reach the ground become doors. Rows are completed by matching detected windows elsewhere on the façade (with AI segmentation only on floors and columns that already have detections), aligned to shared floor heights and columns, and freed of overlaps. Each opening is cut into the wall with a recessed reveal, a frame, a pane that keeps the photograph (glass or door material) and a window sill. Reveals and sills take the façade's photographed wall colour.
 
 | Setting | Options | Effect |
 |---|---|---|
-| Openings | None, Detect in façade photographs | Turns window and door geometry on. Without photographed façades nothing is cut, and the summary says so. |
-| Sensitivity | Low, Medium, High | Contrast needed for an opening and for a repeated match. Higher finds more and risks false openings. |
+| Openings | None, AI segmentation, Image analysis | Turns window and door geometry on. Without photographed façades nothing is cut, and the summary says so. |
+| Sensitivity | Low, Medium, High | Detector confidence (AI) or contrast (image analysis) needed for an opening. Higher finds more and risks false openings. |
+| Run on | Automatic, CPU only, GPU 0, GPU 1 | AI only. Automatic uses the GPUs chosen in **Project settings**, alternating between them, and the CPU when no CUDA device is available. |
+| Outlines | Refine with SAM 2, Detector boxes only | AI only. Without SAM 2 it is faster, but statues and signs are not filtered out. |
 | Reveal | 10, 20, 30, 45 cm | Depth of the recess behind the wall surface. |
 
-Openings are **estimates from image analysis, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast, and marks the result as estimated. The Blender object carries the summary in its `terrablender_openings` property. When openings are cut, procedural façade details are skipped for that building.
+**Install the AI models.** Install the optional packages once:
 
-Limits: the detector prefers precision over recall. Windows that reflect a bright sky, shop fronts and façades hidden by trees or vehicles are often missed. Balconies are not modelled yet.
+```bash
+pip install "terrablender[ai]"
+```
+
+For NVIDIA GPUs, first install PyTorch with CUDA as shown on [pytorch.org](https://pytorch.org/get-started/locally/). On Windows, run `scripts\install_ai.bat` after the first start instead: it installs PyTorch with CUDA (or the CPU build without an NVIDIA driver) and the AI packages into TerraBlender's environment. The first AI generation downloads about 1.1 GB of model weights into the project's `cache/models` folder; later generations reuse them, also offline. On the CPU, a façade takes about 10 seconds. A CUDA GPU runs the models in half precision and should be many times faster, but this has not been measured on GPU hardware yet. Each GPU loads the models once and serves one façade at a time. If the packages or models are missing, generation uses image analysis instead and says so in the summary and the report.
+
+Openings are **estimates, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast. For AI segmentation it also names the models, their licences, the device, the number of proposals and why proposals were rejected. The Blender object carries the summary in its `terrablender_openings` property, and the building's properties show the models and device. When openings are cut, procedural façade details are skipped for that building.
+
+Limits: openings are rectangles, so arched and Gothic windows taller than 3.8 m are skipped rather than cut as boxes. Windows at the edge of a photograph, behind trees or vehicles, and shop fronts are often missed. Balconies are not modelled yet.
 
 ### Large projects
 

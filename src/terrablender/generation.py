@@ -13,8 +13,9 @@ from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
 from .heights import building_shift, shifted
-from .openings import (OPENING_DEFAULTS, apply_openings, detect_openings, opening_settings,
-                       report as opening_report, summary as opening_summary, wall_color)
+from .openings import (AI_METHOD, AI_THRESHOLD, OPENING_DEFAULTS, apply_openings, detect_openings,
+                       opening_settings, openings_from_candidates, report as opening_report,
+                       summary as opening_summary, wall_color)
 from .photo_facades import PHOTO_DEFAULTS, photo_settings, summary as photo_summary, texture_building
 from .project import Project, write_json
 from .system import NO_WINDOW, find_blender
@@ -157,7 +158,61 @@ def photo_geometry(project, building, data, footprint, options, directory, check
 PANE_BASES = {"glass": "window", "door": "door"}
 
 
-def opening_geometry(project, data, options, directory, facades, textures, progress=lambda message: None):
+def model_cache(project: Project) -> Path:
+    """AI model weights live in the project, like every other download, and are reused."""
+    path = project.path / "cache" / "models"
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def detect_all(project, facades, textures, settings, job_id=None, progress=lambda message: None):
+    """Openings on every photographed façade: (openings, method, report extras).
+
+    AI segmentation falls back to image analysis when PyTorch, Transformers or the models are not
+    available; the report says so, so a fallback is never mistaken for an AI result."""
+    count = f"{len(textures)} façade{'s' if len(textures) != 1 else ''}"
+    sensitivity = settings["opening_sensitivity"]
+    extra = {}
+    if settings["openings"] == "ai":
+        from . import segmentation
+
+        try:
+            ok, reason = segmentation.installed()
+            if not ok:
+                raise segmentation.Unavailable(reason)
+            device = segmentation.resolve_device(settings["opening_device"], project.settings().get("cuda_devices", []))
+            label = "CPU" if device == "cpu" else f"GPU {device.split(':')[1]}"
+            if job_id:
+                with project.connect() as connection:
+                    connection.execute("UPDATE jobs SET device = ? WHERE id = ?", (label, job_id))
+            progress(f"Loading window and door models on the {label}")
+            model = segmentation.segmenter(device, model_cache(project), settings["opening_refine"], progress)
+            found, rejected, candidates = [], {}, 0
+            for number, facade in enumerate([facade for facade in facades if facade.index in textures], 1):
+                progress(f"Segmenting windows and doors on the {label}: façade {number} of {len(textures)}")
+                rgba = textures[facade.index]
+                proposals = model.detect(rgba[..., :3], AI_THRESHOLD[sensitivity])
+                proposals = model.refine(rgba[..., :3], proposals)
+                candidates += len(proposals)
+                found.extend(openings_from_candidates(rgba, facade, proposals, sensitivity, rejected=rejected))
+            method = AI_METHOD.format(refine=" with outlines refined by SAM 2" if settings["opening_refine"] else "")
+            extra = {**segmentation.model_record(settings["opening_refine"], label),
+                     "candidates": candidates, "rejected": rejected}
+            return found, method, extra
+        except segmentation.Unavailable as error:
+            extra = {"fallback": f"AI segmentation unavailable, image analysis used instead: {error}"}
+            progress("AI segmentation unavailable: using image analysis")
+    progress(f"Detecting windows and doors on {count}")
+    found = []
+    for facade in facades:
+        if facade.index in textures:
+            found.extend(detect_openings(textures[facade.index], facade, sensitivity))
+    from .openings import METHOD
+    return found, METHOD, extra
+
+
+def opening_geometry(project, data, options, directory, facades, textures, progress=lambda message: None,
+                     job_id=None):
     """Detect windows and doors in the façade textures and cut them into the mesh (LoD3)."""
     settings = opening_settings(options)
     if not textures:
@@ -165,11 +220,7 @@ def opening_geometry(project, data, options, directory, facades, textures, progr
                   "windows": 0, "doors": 0, "facades_with_openings": 0, "openings": [],
                   "note": "No photographed façades: turn on façade photographs to detect openings"}
     else:
-        progress(f"Detecting windows and doors on {len(textures)} façade{'s' if len(textures) != 1 else ''}")
-        found = []
-        for facade in facades:
-            if facade.index in textures:
-                found.extend(detect_openings(textures[facade.index], facade, settings["opening_sensitivity"]))
+        found, method, extra = detect_all(project, facades, textures, settings, job_id, progress)
         progress(f"Cutting {len(found)} openings into the walls")
         materials = dict(data.get("materials") or {})
         cut, built = apply_openings(data, facades, found, settings["opening_depth_m"], materials)
@@ -186,11 +237,12 @@ def opening_geometry(project, data, options, directory, facades, textures, progr
                 color = wall_color(textures[index], by_index[index], built) if index in textures else None
                 materials[role] = {"base": kind, **({"color": color} if color else {})}
         data = {**data, **cut, "materials": materials}
-        result = opening_report(built, len(found), len(textures), settings)
+        result = opening_report(built, len(found), len(textures), settings, method, extra)
     write_json(directory / "openings.json", result)
     options = {**options, "opening_report": {
         "summary": opening_summary(result), "windows": result["windows"], "doors": result["doors"],
-        "estimate": True, "method": result["method"], "report": project.relative(directory / "openings.json")}}
+        "estimate": True, "method": result["method"], "fallback": result.get("fallback", ""),
+        "models": [model["name"] for model in result.get("models", [])], "device": result.get("device", "CPU"), "report": project.relative(directory / "openings.json")}}
     return data, options
 
 
@@ -235,8 +287,8 @@ def build(project: Project, job: dict, blender: Blender, progress=lambda message
     elif not reuse:
         options.pop("photo_report", None)
         facades, textures = [], {}
-    if data and options.get("openings") == "photos":
-        data, options = opening_geometry(project, data, options, directory, facades, textures, progress)
+    if data and options.get("openings") in {"photos", "ai"}:
+        data, options = opening_geometry(project, data, options, directory, facades, textures, progress, job["id"])
     elif not reuse:
         options.pop("opening_report", None)
     details = None

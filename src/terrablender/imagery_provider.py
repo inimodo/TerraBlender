@@ -12,7 +12,7 @@ import numpy as np
 import rasterio
 from PIL import Image
 
-from .tiles import MissingTile, check_region, fetch_parallel, fetch_tile, store_tile, tile_window
+from .tiles import MissingTile, check_region, describe, fetch_parallel, fetch_tile, store_tile, tile_window
 
 # Only services whose licence permits download, caching and derived 3D scenes.
 ORTHO_PROVIDERS = {
@@ -100,13 +100,25 @@ def download_orthophoto(project, bounds, provider_key: str, check_cancel, *, max
             progress(f"Downloading orthophoto tiles {done + 1}/{total}")
 
     jobs = [((x, y), url, cache / f"{window.zoom}/{x}/{y}") for (x, y), url in zip(window.tiles, urls)]
+    host = provider["url"].split("/")[2]
+    failures, done = {}, 0
     for ((x, y), url, tile_path), raw in fetch_parallel(jobs, lambda job: fetch_tile(job[1], job[2]),
                                                         check_cancel, progress=report):
+        done += 1
         if isinstance(raw, MissingTile):
             missing += 1
             continue
-        if isinstance(raw, Exception):
+        if isinstance(raw, ValueError):
             raise raw
+        if isinstance(raw, Exception):
+            # Keep downloading: every tile that arrives is cached, so a retry only fetches the rest.
+            reason = describe(raw)
+            failures[reason] = failures.get(reason, 0) + 1
+            if done >= 16 and sum(failures.values()) == done:
+                raise ConnectionError(
+                    f"{host} could not be reached ({reason}) after several attempts. Check the internet "
+                    "connection, a firewall or proxy, or try again later.") from raw
+            continue
         with Image.open(io.BytesIO(raw)) as image:
             if image.format not in {"JPEG", "PNG", "WEBP"} or image.size != (256, 256):
                 raise ValueError(f"The provider returned an invalid tile: {url}")
@@ -118,6 +130,12 @@ def download_orthophoto(project, bounds, provider_key: str, check_cancel, *, max
         pixels[rgba[:, :, 3] == 0] = 0
         row, col = (y - top) * 256, (x - left) * 256
         mosaic[row:row + 256, col:col + 256] = pixels
+    if failures:
+        count = sum(failures.values())
+        reasons = ", ".join(f"{reason}: {number}" for reason, number in failures.items())
+        raise ConnectionError(
+            f"{count} of {len(urls)} orthophoto tiles could not be downloaded from {host} ({reasons}), even after "
+            f"retrying. The {len(urls) - count - missing} downloaded tiles are kept; retry the job to fetch the rest.")
     if missing == len(urls):
         raise ValueError(f"{provider['label']} has no imagery for this area.")
     cropped = mosaic[window.row0 - top * 256:window.row1 - top * 256, window.col0 - left * 256:window.col1 - left * 256]

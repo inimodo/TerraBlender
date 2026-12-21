@@ -22,7 +22,7 @@ from pyproj import Transformer
 from .geo import WGS84
 from .project import write_json
 from .terrain import elevation_at
-from .tiles import USER_AGENT, check_region, fetch_parallel, store_tile
+from .tiles import USER_AGENT, check_region, fetch_parallel, open_url, store_tile
 
 SEARCH = "https://api.panoramax.xyz/api/search"
 PROVIDER = "Panoramax"
@@ -38,8 +38,7 @@ IMAGE_SIZES = {"thumb": ("Thumbnails (500 px)", 512 * 1024),
 
 def read_json(url: str):
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/geo+json"})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        raw = response.read(32 * 1024 * 1024 + 1)
+    _, raw = open_url(request, timeout=60, limit=32 * 1024 * 1024)
     if len(raw) > 32 * 1024 * 1024:
         raise ValueError("The street imagery catalogue response is too large.")
     return json.loads(raw)
@@ -129,8 +128,7 @@ def download_street_imagery(project, bounds, check_cancel, *, size: str = "sd", 
         target = images / f"{picture['id']}-{used}.jpg"
         if not target.is_file():
             request = urllib.request.Request(picture["assets"][used], headers={"User-Agent": USER_AGENT})
-            with urllib.request.urlopen(request, timeout=60) as response:
-                raw = response.read(limit + 1)
+            _, raw = open_url(request, timeout=60, limit=limit)
             if len(raw) > limit:
                 raise ValueError("oversized image")
             with Image.open(io.BytesIO(raw)) as image:

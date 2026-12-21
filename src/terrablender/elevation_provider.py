@@ -12,6 +12,7 @@ from PIL import Image
 from rasterio.transform import from_bounds
 
 from .geo import Region
+from .tiles import describe, open_url
 
 
 HOST = "https://elevation-tiles-prod.s3.amazonaws.com/terrarium"
@@ -54,8 +55,14 @@ def download_elevation(project, bounds, check_cancel):
             else:
                 request = urllib.request.Request(f"{HOST}/{ZOOM}/{x}/{y}.png",
                                                  headers={"User-Agent": "TerraBlender/0.1"})
-                with urllib.request.urlopen(request, timeout=30) as response:
-                    raw = response.read(1024 * 1024 + 1)
+                try:
+                    _, raw = open_url(request, limit=1024 * 1024)
+                except Exception as error:
+                    if isinstance(error, ValueError):
+                        raise
+                    raise ConnectionError(f"Elevation tile {x}/{y} could not be downloaded from "
+                                          f"{HOST.split('/')[2]} ({describe(error)}), even after retrying. "
+                                          "Downloaded tiles are kept; retry the job.") from error
             with Image.open(io.BytesIO(raw)) as image:
                 if image.format != "PNG" or image.size != (256, 256) or len(raw) > 1024 * 1024:
                     raise ValueError("The provider returned an invalid elevation tile.")

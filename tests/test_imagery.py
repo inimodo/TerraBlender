@@ -16,6 +16,12 @@ from terrablender.street_imagery import photo_positions
 VIENNA = [16.3700, 48.2070, 16.3712, 48.2078]
 
 
+@pytest.fixture(autouse=True)
+def no_retry_wait(monkeypatch):
+    """Downloads retry transient failures; tests do not wait between attempts."""
+    monkeypatch.setattr("terrablender.tiles.RETRY_DELAYS", (0.0, 0.0))
+
+
 def jpeg(color, size=(256, 256)):
     output = io.BytesIO()
     Image.new("RGB", size, color).save(output, "JPEG", quality=95)
@@ -133,14 +139,15 @@ def test_street_imagery_catalogue_licences_and_positions(tmp_path, monkeypatch):
     catalogue, report = download_street_imagery(project, VIENNA, lambda: None, size="sd")
     assert report["pictures"] == 3 and report["downloaded"] == 2 and report["failed"] == 1
     assert report["skipped_licence"] == 1 and report["licences"] == ["CC-BY-SA-4.0"]
-    assert sorted(downloads) == [f"https://panoramax.example/{name}/sd.jpg" for name in "acd"]
+    # The offline instance is tried three times (two retries), the others once.
+    assert sorted(downloads) == [f"https://panoramax.example/{name}/sd.jpg" for name in "acddd"]
     stored = json.loads(catalogue.read_text())
     assert {item["id"]: bool(item["image"]) for item in stored["items"]} == {"a": True, "c": True, "d": False}
     assert stored["items"][0]["camera"] == "Acme One"
     # A second run reuses the downloaded images.
     downloads.clear()
     download_street_imagery(project, VIENNA, lambda: None, size="sd")
-    assert downloads == ["https://panoramax.example/d/sd.jpg"]
+    assert downloads == ["https://panoramax.example/d/sd.jpg"] * 3
     pictures = merge_catalogues(project, [project.relative(catalogue)])
     assert [picture["id"] for picture in pictures] == ["a", "c"]
     project.mutate_settings(lambda settings: settings.update(crs="EPSG:31256", origin=[0.0, 340000.0, 0.0]))
@@ -150,3 +157,52 @@ def test_street_imagery_catalogue_licences_and_positions(tmp_path, monkeypatch):
     assert np.isnan(positions[:, 2]).all()
     with pytest.raises(ValueError, match="smaller area"):
         download_street_imagery(project, [16.2, 48.1, 16.5, 48.3], lambda: None)
+
+
+def test_orthophoto_download_retries_and_resumes(tmp_path, monkeypatch):
+    """Timeouts are retried; tiles that still fail end the job with a clear message, and a retry
+    downloads only those, reusing every tile that arrived."""
+    from terrablender.geo import Region
+    from terrablender.tiles import tile_window
+
+    project = Project.create(tmp_path / "ortho")
+    attempts, state = {}, {"dead": None, "offline": False}
+
+    def respond(request, timeout):
+        url = request.full_url
+        attempts[url] = attempts.get(url, 0) + 1
+        if state["offline"] or url == state["dead"]:
+            raise urllib.error.URLError(TimeoutError("timed out"))
+        if attempts[url] == 1:
+            raise urllib.error.URLError(TimeoutError("timed out"))     # every tile fails once
+        if attempts[url] == 2 and url.endswith("0.jpeg"):
+            raise urllib.error.HTTPError(url, 503, "Busy", {"Retry-After": "0"}, None)
+        return Response(jpeg((0, 120, 200)))
+
+    monkeypatch.setattr("urllib.request.urlopen", respond)
+    path, provenance = download_orthophoto(project, VIENNA, "basemap-at", lambda: None, max_pixels=1024)
+    assert provenance["missing_tiles"] == 0 and path.is_file()
+
+    # A tile that keeps timing out: the rest is downloaded and cached, the error names host and cause.
+    other = tmp_path / "other"
+    project = Project.create(other)
+    attempts.clear()
+    state["dead"] = sorted(f"https://mapsneu.wien.gv.at/basemap/bmaporthofoto30cm/normal/google3857/19/{y}/{x}.jpeg"
+                           for x, y in tile_window(Region(*VIENNA), 19).tiles)[0]
+    with pytest.raises(ConnectionError, match=r"1 of \d+ orthophoto tiles could not be downloaded from "
+                                              r"mapsneu.wien.gv.at \(timed out: 1\).*retry the job"):
+        download_orthophoto(project, VIENNA, "basemap-at", lambda: None, max_pixels=1024)
+    assert attempts[state["dead"]] == 3
+    state["dead"] = None
+    before = dict(attempts)
+    download_orthophoto(project, VIENNA, "basemap-at", lambda: None, max_pixels=1024)
+    fetched_again = [url for url in attempts if attempts[url] != before.get(url, 0)]
+    assert len(fetched_again) == 1
+
+    # Offline: the download stops early instead of waiting for every tile.
+    project = Project.create(tmp_path / "offline")
+    attempts.clear()
+    state["offline"] = True
+    with pytest.raises(ConnectionError, match="could not be reached"):
+        download_orthophoto(project, [16.36, 48.20, 16.38, 48.21], "basemap-at", lambda: None, max_pixels=4096)
+    assert len(attempts) <= 16

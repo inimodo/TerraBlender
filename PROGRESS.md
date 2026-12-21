@@ -318,3 +318,14 @@
 - Real data: a new test project in Vienna's Nordbahnviertel (63 OSM buildings via the OSM API because all Overpass servers failed, 100 Panoramax photos). Grounding DINO finds balconies in the raw panoramas. But most façade textures there are misprojected: the 360° helmet-camera photos put sky, street perspective or neighbouring buildings onto the walls. The pipeline then builds balconies and windows where the wrong photo shows them (e.g. staggered balconies taken from a building seen in perspective). The Stephansplatz benchmark is unchanged (same counts as before).
 - Known issues: façade projection quality for these panorama sequences (pose/heading) is the limiting factor for real-world openings and balconies; the scale check catches only grossly wrong textures. Loggias are built as projecting balconies. Balcony railings are opaque panels showing the photograph.
 - Next: diagnose and fix façade projection for 360° sequences (heading/pitch refinement, rejecting views that do not show the wall); then occluder masking.
+
+
+## 2026-12-21 — Download robustness (orthophoto timeout)
+
+- User report: **Download → Orthophoto** failed with `URLError: [WinError 10060]` (a connection timeout) and a raw traceback. basemap.at answered normally from the development container (about 0.7 s per tile), so it was a transient network timeout on the user's side; one failed tile ended the whole job.
+- Completed:
+  - `tiles.open_url`: every tile, photo, catalogue and elevation request retries timeouts, dropped connections and HTTP 408/425/429/5xx twice (after 2 s and 6 s), honouring Retry-After up to a minute.
+  - Orthophoto: a tile that still fails no longer stops the download. The other tiles are fetched and cached, then the job fails with a readable message ("N of M orthophoto tiles could not be downloaded from <host> (timed out: N) … retry the job to fetch the rest"). **Retry** downloads only the missing tiles. If the first 16 tiles all fail, the job stops at once: "<host> could not be reached (timed out) … check the internet connection, a firewall or proxy". No partial orthophoto is written.
+  - Elevation tiles and the Panoramax catalogue use the same retries, with a readable error.
+- Files: `tiles.py`, `imagery_provider.py`, `elevation_provider.py`, `street_imagery.py`, `tests/test_imagery.py`.
+- Tests: 55 pass, 1 skipped. New: retry after timeouts and a 503, a persistently failing tile (clear error, only that tile refetched on retry), early stop when offline. Manual: real basemap.at download of 70 tiles in 11 s.

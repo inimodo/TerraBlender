@@ -15,7 +15,7 @@ from typing import Any, Iterator
 
 DIRECTORIES = (
     "data/elevation", "data/orthophotos", "data/osm", "data/citygml", "data/imported",
-    "assets/buildings", "assets/terrain", "assets/roads", "assets/vegetation",
+    "assets/buildings", "assets/terrain", "assets/roads", "assets/vegetation", "assets/library", "assets/placements",
     "cache", "output/textures", "output/tiles", "logs",
 )
 SCHEMA = """
@@ -54,6 +54,25 @@ CREATE TABLE publication (
 );
 PRAGMA user_version = 2;
 """
+# The asset library and its placement plans; also added to projects created before they existed.
+LIBRARY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS library (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, category TEXT NOT NULL, version TEXT NOT NULL,
+    path TEXT NOT NULL, settings TEXT NOT NULL, created TEXT NOT NULL, updated TEXT NOT NULL,
+    removed INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS plans (
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, options TEXT NOT NULL, report TEXT NOT NULL DEFAULT '{}',
+    created TEXT NOT NULL, updated TEXT
+);
+CREATE TABLE IF NOT EXISTS placements (
+    plan_id TEXT NOT NULL REFERENCES plans(id) ON DELETE CASCADE, id TEXT NOT NULL, category TEXT NOT NULL,
+    x REAL NOT NULL, y REAL NOT NULL, heading REAL NOT NULL, size REAL NOT NULL DEFAULT 1, source TEXT NOT NULL,
+    confidence REAL NOT NULL, estimate INTEGER NOT NULL, detail TEXT NOT NULL DEFAULT '{}',
+    removed INTEGER NOT NULL DEFAULT 0, asset_id TEXT, turn REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (plan_id, id)
+) WITHOUT ROWID;
+"""
 
 JOB_LABELS = {
     "import_buildings": "Import buildings",
@@ -63,8 +82,13 @@ JOB_LABELS = {
     "fetch_street_imagery": "Download street imagery",
     "import_raster": "Import raster",
     "generate": "Generate building",
-    "rebuild_terrain": "Rebuild terrain",
-    "assemble": "Assemble Blender scene",
+    "rebuild_terrain": "Resample elevation data",
+    "fetch_map": "Download OpenStreetMap map data",
+    "generate_terrain": "Generate terrain",
+    "library_asset": "Create library asset",
+    "update_plan": "Compile placement plan",
+    "sync_scene": "Update Blender scene",
+    "assemble": "Rebuild Blender scene",
 }
 TERMINAL_STATES = {"succeeded", "failed", "cancelled", "interrupted"}
 
@@ -125,7 +149,7 @@ class Project:
             (project.path / directory).mkdir(parents=True, exist_ok=True)
         with sqlite3.connect(project.path / "project.db") as connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            connection.executescript(SCHEMA)
+            connection.executescript(SCHEMA + LIBRARY_SCHEMA)
         write_json(project.path / "project.json", {
             "version": 1,
             "name": name or project.path.name,
@@ -163,6 +187,16 @@ class Project:
             if version == 1:
                 migrate_bounds(connection)
             connection.execute("CREATE INDEX IF NOT EXISTS building_span ON buildings((maxx - minx))")
+            for statement in LIBRARY_SCHEMA.split(";"):
+                connection.execute(statement)
+        for directory in DIRECTORIES:
+            (project.path / directory).mkdir(parents=True, exist_ok=True)
+        # Before the terrain tool existed, imported rasters were built into the scene directly. That terrain
+        # stays in the output until a new one is generated.
+        terrain = project.state("terrain")
+        if terrain and not project.state("game_terrain") and (project.path / terrain["path"] / "terrain.blend").is_file():
+            project.set_state("game_terrain", {"path": terrain["path"], "options": None, "imported": True,
+                                               "report": {"notes": ["Imported terrain from before the terrain tool"]}})
         return project
 
     @contextmanager
@@ -287,6 +321,18 @@ class Project:
                 jobs.append(job_id)
             self.touch(connection)
         return jobs
+
+    def request_sync(self) -> str | None:
+        """Queue one update of the Blender scene, unless one is already waiting."""
+        with self.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute("SELECT 1 FROM jobs WHERE kind = 'sync_scene' AND state = 'queued'").fetchone():
+                return None
+            job_id = uuid.uuid4().hex
+            connection.execute("INSERT INTO jobs (id, kind, payload, state, created) VALUES (?, 'sync_scene', '{}', "
+                               "'queued', ?)", (job_id, now()))
+            self.touch(connection)
+        return job_id
 
     def jobs(self) -> list[dict]:
         with self.connect() as connection:

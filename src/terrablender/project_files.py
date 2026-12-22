@@ -22,7 +22,7 @@ from PySide6.QtWidgets import (
 
 from .theme import icon
 
-RASTER_KINDS = {"elevation": ("Elevation", "terrain"), "orthoimage": ("Orthophotos", "photo")}
+RASTER_KINDS = {"elevation": ("Elevation", "terrain"), "orthoimage": ("Orthophotos", "photo"), "map": ("Map data", "map")}
 BUILDING_PROVIDERS = ("CityGML", "GeoJSON", "OpenStreetMap")
 
 
@@ -97,7 +97,9 @@ def collect(project) -> list[dict]:
             "SELECT a.version, a.building_id, a.path, a.created, b.name, b.external_id, b.active_version "
             "FROM assets a JOIN buildings b ON b.id = a.building_id ORDER BY b.name, a.created")]
         states = {row["key"]: json.loads(row["value"]) for row in connection.execute(
-            "SELECT key, value FROM state WHERE key IN ('terrain', 'street_imagery', 'scene')")}
+            "SELECT key, value FROM state WHERE key IN ('terrain', 'game_terrain', 'street_imagery', 'scene', 'placement')")}
+        library = [dict(row) for row in connection.execute(
+            "SELECT id, name, category, path, updated FROM library WHERE removed = 0 ORDER BY category, name")]
 
     # Imported and downloaded source files, as recorded with their provenance.
     by_provider = defaultdict(list)
@@ -138,7 +140,7 @@ def collect(project) -> list[dict]:
     for kind, (title, icon_name) in RASTER_KINDS.items():
         files = rasters.pop(kind, [])
         if files:
-            groups.append(node(title, detail=plural(len(files), "GeoTIFF file"), size=total(files), icon_name=icon_name,
+            groups.append(node(title, detail=plural(len(files), "GeoTIFF file" if kind != "map" else "file"), size=total(files), icon_name=icon_name,
                                children=files, key=kind))
     for kind, files in sorted(rasters.items()):
         groups.append(node(kind.capitalize(), detail=plural(len(files), "file"), size=total(files), children=files, key=kind))
@@ -174,7 +176,13 @@ def collect(project) -> list[dict]:
     if terrain.get("path"):
         path = root / terrain["path"]
         size, count = folder_size(path)
-        outputs.append(node("Terrain", detail=plural(count, "file") + " · mesh and textures", path=str(path), size=size,
+        outputs.append(node("Elevation samples", detail=plural(count, "file") + " · read from the source rasters", path=str(path),
+                            size=size, icon_name="terrain", key="generated:samples"))
+    made = states.get("game_terrain") or {}
+    if made.get("path") and made["path"] != terrain.get("path"):
+        path = root / made["path"]
+        size, count = folder_size(path)
+        outputs.append(node("Terrain", detail=plural(count, "file") + " · chunks, textures and heightmap", path=str(path), size=size,
                             icon_name="terrain", key="generated:terrain"))
     if generated:
         per_building = defaultdict(list)
@@ -194,6 +202,19 @@ def collect(project) -> list[dict]:
                     for identity, versions in per_building.items()]
         outputs.append(node("Buildings", detail=f"{len(children):,} generated · {plural(len(generated), 'version')}",
                             size=total(children), icon_name="generate", children=children, key="generated:buildings"))
+    if library:
+        children = []
+        for asset in library:
+            path = root / asset["path"]
+            children.append(node(asset["name"], detail=f"{asset['category'].replace('_', ' ')} · updated {day(asset['updated'])}",
+                                 path=str(path), size=folder_size(path)[0], key=f"library:{asset['id']}"))
+        outputs.append(node("Asset library", detail=plural(len(children), "asset"), size=total(children), icon_name="library",
+                            children=children, key="generated:library"))
+    placed = states.get("placement") or {}
+    if placed.get("path"):
+        path = root / placed["path"]
+        outputs.append(node("Placed assets", detail=f"{placed['count']:,} objects · {placed['plan_name']}", path=str(path),
+                            size=folder_size(path)[0], icon_name="place", key="generated:placement"))
     scene = states.get("scene") or {}
     if scene.get("path"):
         path = root / scene["path"]

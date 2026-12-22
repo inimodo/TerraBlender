@@ -22,9 +22,9 @@ dependencies = [
 
 [project.optional-dependencies]
 test = ["pytest>=8,<10"]
-# Optional AI window and door segmentation (Grounding DINO and SAM 2). For NVIDIA GPUs, install
+# Optional local AI: façade and object recognition (Grounding DINO, SAM 2) and 3D assets (Shap-E). For NVIDIA GPUs, install
 # PyTorch with CUDA from pytorch.org before this extra.
-ai = ["torch>=2.4", "transformers>=4.56"]
+ai = ["torch>=2.4", "transformers>=4.56", "diffusers>=0.35"]
 
 [project.scripts]
 terrablender = "terrablender.__main__:main"

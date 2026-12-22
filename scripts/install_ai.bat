@@ -1,6 +1,6 @@
 @echo off
 setlocal EnableExtensions
-rem Installs the optional AI window and door segmentation packages into TerraBlender's environment.
+rem Installs the optional AI packages (facades, asset placement, 3D assets) into TerraBlender's environment.
 rem Uses PyTorch with CUDA when an NVIDIA driver is present, else the CPU build.
 
 pushd "%~dp0\.."
@@ -22,7 +22,7 @@ if errorlevel 1 goto :failed
 "%TERRA_VENV_PYTHON%" -m pip install -e ".[ai]"
 if errorlevel 1 goto :failed
 "%TERRA_VENV_PYTHON%" -c "import torch; print('PyTorch', torch.__version__, '- CUDA devices:', torch.cuda.device_count())"
-echo AI segmentation is installed. Models download into each project on first use.
+echo The AI packages are installed. Models download into each project on first use.
 popd
 pause
 exit /b 0

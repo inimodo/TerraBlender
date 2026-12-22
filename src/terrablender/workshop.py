@@ -138,6 +138,9 @@ class OrbitView(Viewport):
 
 def combo(items, value):
     box = QComboBox()
+    # Long entries must not make a panel wider than the space it has.
+    box.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
+    box.setMinimumContentsLength(10)
     for text, data in items:
         box.addItem(text, data)
     index = box.findData(value)

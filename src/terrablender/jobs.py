@@ -9,17 +9,19 @@ import os
 import re
 import sqlite3
 import threading
+import time
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
 from pathlib import Path
 
 from filelock import FileLock, Timeout
 
-from . import generation
+from . import detection, game_terrain, generation, library, placement, placement_plan, scene_sync
 from .elevation_provider import download_elevation, ATTRIBUTION
 from .generation import Blender, Cancelled
 from .geo import Region, ensure_reference
 from .imagery_provider import download_orthophoto
+from .map_data import fetch_map
 from .project import Project, now
 from .providers import Endpoints, download_osm, import_buildings, osm_part_imported, osm_parts
 from .street_imagery import download_street_imagery
@@ -32,7 +34,10 @@ def file_digest(path: Path) -> str:
 
 
 # Jobs of these kinds run side by side; any other job runs alone.
-PARALLEL_KINDS = {"generate", "import_buildings"}
+PARALLEL_KINDS = {"generate", "import_buildings", "library_asset"}
+# Scene updates wait until other work is done, but not longer than this, so a long queue still shows results.
+SYNC_KIND = "sync_scene"
+SYNC_WAIT_S = 45
 
 
 def cpu_count() -> int:
@@ -178,8 +183,12 @@ class Worker:
             if terrain:
                 connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('terrain', ?)",
                                    (json.dumps(terrain),))
+            if "placement" in payload:
+                connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('placement', ?)",
+                                   (json.dumps(payload["placement"]),))
             connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('scene', ?)",
-                               (json.dumps({"version": job_id, "path": "output/city.blend", "published": now()}),))
+                               (json.dumps({"version": job_id, "path": "output/city.blend", "published": now(),
+                                            "manifest": payload.get("manifest")}),))
             connection.execute("""
                 UPDATE jobs SET state = 'succeeded', progress = ?, finished = ? WHERE id = ?
             """, (payload["message"], now(), job_id))
@@ -203,35 +212,61 @@ class Worker:
                 pending.replace(output)
             self.finalize_publication(row["job_id"], payload)
 
-    def publish(self, job: dict, blender: Blender, *, asset=None, terrain=None, message: str):
+    def activate(self, job_id: str, message: str, write) -> None:
+        """Record a finished result and complete its job in one transaction, then update the Blender scene."""
+        with self.project.connect() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            updated = connection.execute("""
+                UPDATE jobs SET state = 'succeeded', progress = ?, finished = ?
+                WHERE id = ? AND state = 'running' AND cancel_requested = 0
+            """, (message, now(), job_id))
+            if not updated.rowcount:
+                raise Cancelled("Cancelled before the result was saved.")
+            write(connection)
+            self.project.touch(connection)
+        self.project.request_sync()
+
+    def store_state(self, key: str, value):
+        def write(connection):
+            connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES (?, ?)", (key, json.dumps(value)))
+        return write
+
+    def sync_scene(self, job: dict, blender: Blender, rebuild: bool = False) -> None:
+        """Bring output/city.blend up to date with the generated terrain, buildings and placed assets."""
         job_id = job["id"]
         with self.scene_lock:
             self.check_cancel(job_id)
             with self.project.connect() as connection:
                 if connection.execute("SELECT slot FROM publication").fetchone():
-                    raise RuntimeError("Resolve the interrupted scene publication before assembling again.")
-                assets = connection.execute("""
-                    SELECT a.building_id, a.path, a.source_id FROM assets a
-                    JOIN buildings b ON b.active_version = a.version ORDER BY a.building_id
-                """).fetchall()
-            versions = {row["building_id"]: dict(row) for row in assets}
-            if asset:
-                versions[asset["building_id"]] = asset
-            current_terrain = terrain or self.project.state("terrain")
-            files = [str(self.project.file(row["path"]) / "building.blend") for row in versions.values()]
-            source_ids = {row["source_id"] for row in versions.values()}
-            if current_terrain:
-                files.append(str(self.project.file(current_terrain["path"]) / "terrain.blend"))
-                for ids in source_lists(current_terrain["sources"]).values():
-                    source_ids.update(ids)
-            with self.project.connect() as connection:
-                sources = {source_id: json.loads(connection.execute(
-                    "SELECT metadata FROM sources WHERE id = ?", (source_id,)).fetchone()[0])
-                    for source_id in sorted(source_ids)}
+                    raise RuntimeError("Resolve the interrupted scene publication before updating the scene again.")
+            self.job_progress(job_id, "Placing assets")
+            placed = placement.resolve(self.project)
+            parts = scene_sync.desired_parts(self.project, placed)
+            scale = game_terrain.game_scale(self.project.settings())
+            wanted = scene_sync.manifest(parts, scale)
+            output = self.project.file("output/city.blend")
+            published = (self.project.state("scene") or {}).get("manifest")
+            if not parts and not output.is_file():
+                self.activate_quietly(job_id, "Nothing to write yet: create the terrain, generate a building or place assets", placed)
+                return
+            if published == wanted and output.is_file() and not rebuild:
+                self.activate_quietly(job_id, "The Blender scene is up to date", placed)
+                return
+            before = (published or {}).get("parts", {})
+            changed = [key for key, version in wanted["parts"].items() if before.get(key) != version]
+            removed = [key for key in before if key not in wanted["parts"]]
+            incremental = bool(published) and output.is_file() and not rebuild
             pending = self.project.file(f"output/.pending-{job_id}.blend")
-            self.job_progress(job_id, "Assembling Blender scene")
-            blender.run("assemble", assets=files, output=str(pending), publication=job_id, sources=sources)
-            record = {"asset": asset, "terrain": terrain, "pending": self.project.relative(pending),
+            self.job_progress(job_id, f"Updating {len(changed):,} of {len(parts):,} scene parts" if incremental
+                              else f"Building the scene from {len(parts):,} parts")
+            blender.run("sync", base=str(output) if incremental else None, output=str(pending), publication=job_id, scale=scale,
+                        sources=scene_sync.source_records(self.project, parts),
+                        parts=[{"key": key, "version": part["version"],
+                                "file": str(self.project.file(part["file"])) if part.get("file") else None,
+                                "placement": self.placement_request(part) if part.get("placement") else None}
+                               for key, part in parts.items()])
+            message = "Blender scene updated · " + self.scene_summary(parts, placed, scale, len(removed))
+            record = {"placement": placed, "manifest": wanted, "pending": self.project.relative(pending),
                       "sha256": file_digest(pending), "message": message}
             with self.project.connect() as connection:
                 updated = connection.execute("""
@@ -243,13 +278,52 @@ class Worker:
                     raise Cancelled("Cancelled before scene publication.")
                 connection.execute("INSERT INTO publication VALUES (1, ?, ?)", (job_id, json.dumps(record)))
             try:
-                pending.replace(self.project.file("output/city.blend"))
-            except OSError:
-                # The previous canonical scene remains in place if replacement fails.
+                self.replace_scene(pending, output)
+            except OSError as error:
+                # The previous scene remains in place if replacement fails.
+                pending.unlink(missing_ok=True)
                 with self.project.connect() as connection:
                     connection.execute("DELETE FROM publication WHERE job_id = ?", (job_id,))
-                raise
+                raise RuntimeError(f"output/city.blend could not be replaced; another program may be using it. {error}") from error
             self.finalize_publication(job_id, record)
+
+    @staticmethod
+    def replace_scene(pending: Path, output: Path) -> None:
+        for attempt in range(5):
+            try:
+                pending.replace(output)
+                return
+            except PermissionError:
+                if attempt == 4:        # Windows refuses while another program reads the file.
+                    raise
+                time.sleep(1)
+
+    def activate_quietly(self, job_id: str, message: str, placed: dict | None) -> None:
+        """Nothing changed in the scene: only the job and the placement record are written."""
+        with self.project.connect() as connection:
+            connection.execute("INSERT OR REPLACE INTO state(key, value) VALUES ('placement', ?)", (json.dumps(placed),))
+        self.finish(job_id, "succeeded", message)
+
+    def placement_request(self, part: dict) -> dict:
+        directory = self.project.file(part["placement"])
+        record = json.loads((directory / "placement.json").read_text(encoding="utf-8"))
+        return {"arrays": str(directory / "placement.npz"), "plan": record["plan_name"],
+                "assets": [{**asset, "file": str(self.project.file(asset["path"]) / "asset.blend")}
+                           for asset in record["assets"]]}
+
+    @staticmethod
+    def scene_summary(parts, placed, scale, removed) -> str:
+        buildings = sum(key.startswith("building:") for key in parts)
+        listed = [text for text in ("terrain" if "terrain" in parts else "",
+                                    f"{buildings:,} building{'s' if buildings != 1 else ''}" if buildings else "",
+                                    f"{placed['count']:,} placed assets" if placed and placed["count"] else "") if text]
+        text = ", ".join(listed) or "empty"
+        if scale != 1:
+            text += f" · scale {game_terrain.scale_text(scale)}"
+        missing = sum((placed or {}).get("missing", {}).values())
+        if missing:
+            text += f" · {missing:,} planned objects have no library asset yet"
+        return text + (f" · {removed:,} parts removed" if removed else "")
 
     def run_job(self, job: dict):
         job_id = job["id"]
@@ -281,7 +355,50 @@ class Worker:
                     asset = generation.build(self.project, job, blender,
                                              lambda message: self.job_progress(job_id, message))
                     check_cancel()
-                    self.publish(job, blender, asset=asset, message="Building and scene saved")
+
+                    def write(connection):
+                        connection.execute("INSERT INTO assets VALUES (?, ?, ?, ?, ?, ?)", (
+                            asset["version"], asset["building_id"], asset["source_id"], asset["path"],
+                            json.dumps(asset["settings"]), now()))
+                        connection.execute("UPDATE buildings SET active_version = ? WHERE id = ?",
+                                           (asset["version"], asset["building_id"]))
+                    self.activate(job_id, "Building saved", write)
+                case "fetch_map":
+                    message = fetch_map(self.project, Region(*payload["bounds"]), payload.get("refresh", False),
+                                        check_cancel, lambda message: self.job_progress(job_id, message))
+                    self.finish(job_id, "succeeded", message)
+                case "generate_terrain":
+                    options = game_terrain.terrain_options(self.project, payload.get("options"))
+                    directory = self.project.file(f"assets/terrain/{job_id}")
+                    directory.mkdir(exist_ok=True)
+                    signature = game_terrain.signature(self.project, options)
+                    geometry = game_terrain.generate(self.project, directory, options, check_cancel,
+                                                     lambda message: self.job_progress(job_id, message))
+                    self.job_progress(job_id, "Building the Blender terrain")
+                    blender.run("terrain", directory=str(directory), geometry=geometry)
+                    report = geometry["report"]
+                    self.activate(job_id, " · ".join(["Terrain generated", report["layout"], *report["notes"]]),
+                                  self.store_state("game_terrain", {
+                                      "path": self.project.relative(directory), "options": options, "created": now(),
+                                      "signature": signature, "report": report}))
+                case "library_asset":
+                    self.job_progress(job_id, "Preparing the asset")
+                    item = library.build_asset(self.project, job, blender,
+                                               lambda message: self.job_progress(job_id, message))
+                    check_cancel()
+                    size = item["settings"]["model"]["size_m"]
+                    self.activate(job_id, f"{item['name']} saved · {size[0]:.2f} × {size[1]:.2f} × {size[2]:.2f} m · "
+                                          f"{item['settings']['model']['faces']:,} faces",
+                                  lambda connection: library.save_asset(self.project, connection, item))
+                case "update_plan":
+                    try:
+                        message = placement_plan.compile_plan(self.project, payload["plan"], job_id, check_cancel,
+                                                              lambda message: self.job_progress(job_id, message))
+                    finally:
+                        detection.release()
+                    self.finish(job_id, "succeeded", message)
+                    if placement.active_plan(self.project) == payload["plan"]:
+                        self.project.request_sync()
                 case "import_raster" | "fetch_elevation" | "fetch_orthophoto":
                     if job["kind"] == "fetch_elevation":
                         self.job_progress(job_id, "Downloading elevation tiles")
@@ -311,10 +428,9 @@ class Worker:
                     self.job_progress(job_id, "Resampling terrain")
                     geometry = make_terrain(self.project, directory, sources, source_id)
                     check_cancel()
-                    self.job_progress(job_id, "Building Blender terrain")
-                    blender.run("terrain", directory=str(directory), geometry=geometry)
                     record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
-                    self.publish(job, blender, terrain=record, message="Terrain and scene saved")
+                    self.project.set_state("terrain", record)
+                    self.finish(job_id, "succeeded", "Elevation saved" if payload["kind"] == "elevation" else "Orthophoto saved")
                 case "fetch_street_imagery":
                     self.job_progress(job_id, "Searching street imagery")
                     catalogue, report = download_street_imagery(
@@ -340,12 +456,11 @@ class Worker:
                     self.job_progress(job_id, "Resampling terrain")
                     geometry = make_terrain(self.project, directory, sources)
                     check_cancel()
-                    self.job_progress(job_id, "Building Blender terrain")
-                    blender.run("terrain", directory=str(directory), geometry=geometry)
                     record = {"path": self.project.relative(directory), "sources": sources, "coverage": geometry["coverage"]}
-                    self.publish(job, blender, terrain=record, message="Terrain rebuilt and scene saved")
-                case "assemble":
-                    self.publish(job, blender, message="Scene saved")
+                    self.project.set_state("terrain", record)
+                    self.finish(job_id, "succeeded", "Elevation data resampled")
+                case "sync_scene" | "assemble":
+                    self.sync_scene(job, blender, rebuild=job["kind"] == "assemble")
                 case _:
                     raise ValueError(f"Unsupported job {job['kind']}.")
             with log_path.open("a", encoding="utf-8") as log:
@@ -388,33 +503,49 @@ class Worker:
         generation_capacity = max(1, min(8, int(self.project.settings()["cpu_workers"])))
         # Imports wait on the process pool, so one thread per core keeps every core parsing.
         capacity = max(generation_capacity, cpu_count())
-        with ThreadPoolExecutor(max_workers=capacity) as pool:
+        with ThreadPoolExecutor(max_workers=capacity + 1) as pool:
             running = {}
             while True:
                 for future in list(running):
                     if future.done():
                         future.result()
                         del running[future]
-                with self.project.connect() as connection:
-                    job = connection.execute("SELECT * FROM jobs WHERE state = 'queued' ORDER BY rowid LIMIT 1").fetchone()
-                    paused = connection.execute("SELECT value FROM state WHERE key = 'queue_paused'").fetchone()
-                    if paused and json.loads(paused[0]):
-                        job = None
-                    limit = generation_capacity if job and job["kind"] == "generate" else capacity
-                    same_building = job and job["building_id"] and any(
-                        item["building_id"] == job["building_id"] for item in running.values())
-                    compatible = job and (not running or (job["kind"] in PARALLEL_KINDS and all(
-                        item["kind"] == job["kind"] for item in running.values())))
-                    if job and len(running) < limit and not same_building and compatible:
-                        claimed = connection.execute("""
-                            UPDATE jobs SET state = 'running', started = ?, progress = 'Starting'
-                            WHERE id = ? AND state = 'queued'
-                        """, (now(), job["id"]))
-                        if claimed.rowcount:
-                            self.project.touch(connection)
-                            connection.commit()
-                            running[pool.submit(self.run_job, dict(job))] = dict(job)
-                        continue
+                job = self.claim(running, generation_capacity, capacity)
+                if job:
+                    running[pool.submit(self.run_job, job)] = job
+                    continue
                 if not running:
                     break
-                wait(running, return_when=FIRST_COMPLETED)
+                wait(running, timeout=5, return_when=FIRST_COMPLETED)
+
+    def claim(self, running: dict, generation_capacity: int, capacity: int) -> dict | None:
+        """The next job that may start beside the running ones, marked as running."""
+        others = [item for item in running.values() if item["kind"] != SYNC_KIND]
+        with self.project.connect() as connection:
+            paused = connection.execute("SELECT value FROM state WHERE key = 'queue_paused'").fetchone()
+            if paused and json.loads(paused[0]):
+                return None
+            job = connection.execute("SELECT * FROM jobs WHERE state = 'queued' AND kind != ? ORDER BY rowid LIMIT 1",
+                                     (SYNC_KIND,)).fetchone()
+            sync = connection.execute("SELECT *, (julianday('now') - julianday(created)) * 86400 AS age FROM jobs "
+                                      "WHERE state = 'queued' AND kind = ? ORDER BY rowid LIMIT 1", (SYNC_KIND,)).fetchone()
+            syncing = len(others) < len(running)
+            if sync and not syncing and ((not job and not others) or sync["age"] > SYNC_WAIT_S):
+                chosen = sync
+            else:
+                if not job:
+                    return None
+                limit = generation_capacity if job["kind"] == "generate" else capacity
+                same_building = job["building_id"] and any(item["building_id"] == job["building_id"] for item in others)
+                compatible = not running or (job["kind"] in PARALLEL_KINDS and all(
+                    item["kind"] == job["kind"] for item in others)) or (syncing and not others and job["kind"] != "assemble")
+                if len(others) >= limit or same_building or not compatible:
+                    return None
+                chosen = job
+            claimed = connection.execute("""
+                UPDATE jobs SET state = 'running', started = ?, progress = 'Starting' WHERE id = ? AND state = 'queued'
+            """, (now(), chosen["id"]))
+            if not claimed.rowcount:
+                return None
+            self.project.touch(connection)
+            return dict(chosen)

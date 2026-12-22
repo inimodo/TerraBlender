@@ -198,12 +198,15 @@ def build_asset(request):
     preview(collection.objects, directory / "preview.json")
 
 
-def grid_object(name, path, collection, material):
+def grid_object(name, path, collection, material, origin=None):
     """Create a large terrain mesh from arrays without per-vertex Python loops."""
     import numpy as np
 
     with np.load(path, allow_pickle=False) as arrays:
         vertices, faces, uv = arrays["vertices"], arrays["faces"], arrays["uv"]
+    if origin:
+        # Chunks have their own origin (south-west corner), as game engines expect.
+        vertices = vertices.astype(np.float64) - np.asarray(origin)
     mesh = bpy.data.meshes.new(name)
     mesh.vertices.add(len(vertices))
     mesh.vertices.foreach_set("co", vertices.astype(np.float32).ravel())
@@ -221,6 +224,8 @@ def grid_object(name, path, collection, material):
     mesh.materials.append(material)
     mesh.update()
     obj = bpy.data.objects.new(name, mesh)
+    if origin:
+        obj.location = origin
     collection.objects.link(obj)
     return obj
 
@@ -230,11 +235,13 @@ def build_terrain(request):
     metadata(scene, request)
     collection = bpy.data.collections.new("Terrain")
     scene.collection.children.link(collection)
+    if request["geometry"].get("report"):
+        collection["terrablender_report"] = json.dumps(request["geometry"]["report"], ensure_ascii=False)
     for index, terrain in enumerate(request["geometry"]["tiles"]):
         material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
-        name = "Terrain" if index == 0 else f"Terrain {index + 1}"
+        name = terrain.get("name") or ("Terrain" if index == 0 else f"Terrain {index + 1}")
         if "mesh" in terrain:
-            obj = grid_object(name, terrain["mesh"], collection, material)
+            obj = grid_object(name, terrain["mesh"], collection, material, terrain.get("origin"))
         else:
             obj = make_mesh(name, terrain, collection, {"terrain": material})
         obj["terrablender_elevation_source"] = terrain["elevation_source"]
@@ -245,23 +252,387 @@ def build_terrain(request):
     save(Path(request["directory"]) / "terrain.blend")
 
 
-def assemble(request):
-    scene = new_scene()
+def scale_objects(objects, factor):
+    """Scale about the project origin; children follow their parents."""
+    from mathutils import Matrix
+
+    if factor == 1:
+        return
+    scaling = Matrix.Diagonal((factor, factor, factor, 1.0))
+    for obj in objects:
+        if obj.parent is None:
+            obj.matrix_basis = scaling @ obj.matrix_basis
+
+
+def remove_collection(collection):
+    for obj in list(collection.all_objects):
+        bpy.data.objects.remove(obj, do_unlink=True)
+    for child in list(collection.children_recursive):
+        bpy.data.collections.remove(child)
+    bpy.data.collections.remove(collection)
+
+
+def append_collections(filename):
+    with bpy.data.libraries.load(filename, link=False) as (available, imported):
+        imported.collections = available.collections
+    return [collection for collection in imported.collections if collection is not None]
+
+
+def place_assets(request, collection):
+    """Copies of the library objects that share their mesh data, one group per asset."""
+    import numpy as np
+    from mathutils import Matrix
+
+    with np.load(request["arrays"], allow_pickle=False) as arrays:
+        which, positions, headings, scales, ids = (arrays[name].tolist() for name in
+                                                   ("asset", "position", "heading", "scale", "ids"))
+    templates, groups = [], []
+    masters = []
+    for asset in request["assets"]:
+        loaded = append_collections(asset["file"])
+        masters += loaded
+        children = {child for collection_ in loaded for child in collection_.children_recursive}
+        objects = [obj for collection_ in loaded if collection_ not in children for obj in collection_.all_objects]
+        templates.append([(obj, world_matrix(obj)) for obj in objects if obj.type != "EMPTY"])
+        group = bpy.data.collections.new(asset["name"])
+        group["terrablender_asset"] = asset["id"]
+        group["terrablender_category"] = asset["category"]
+        collection.children.link(group)
+        groups.append(group)
+    for index, position, heading, size, identity in zip(which, positions, headings, scales, ids):
+        # Headings run clockwise from north (+Y); Blender turns counter-clockwise.
+        matrix = Matrix.Translation(position) @ Matrix.Rotation(-heading, 4, "Z") @ Matrix.Diagonal((size, size, size, 1.0))
+        for obj, own in templates[index]:
+            placed = obj.copy()         # shares the mesh
+            placed.parent = None
+            placed.matrix_basis = matrix @ own
+            placed["terrablender_placement"] = identity
+            groups[index].objects.link(placed)
+    for collection_ in masters:
+        if collection_.name in bpy.data.collections:
+            remove_collection(collection_)
+
+
+def world_matrix(obj):
+    """The object's place in its file; matrix_world is not evaluated for objects outside a scene."""
+    matrix = obj.matrix_basis.copy()
+    while obj.parent is not None:
+        matrix = obj.parent.matrix_basis @ obj.matrix_parent_inverse @ matrix
+        obj = obj.parent
+    return matrix
+
+
+def sync(request):
+    """Exchange the changed parts of the scene. Collections without a TerraBlender tag are the user's own."""
+    scene = None
+    if request["base"]:
+        try:
+            bpy.ops.wm.open_mainfile(filepath=request["base"], load_ui=False)
+            scene = bpy.context.scene
+            if "terrablender_scale" not in scene:
+                scene = None
+        except RuntimeError as error:
+            print(f"The previous scene could not be opened and is rebuilt: {error}")
+    if scene is None:
+        scene = new_scene()
+    factor = 1.0 / request["scale"]
+    previous = scene.get("terrablender_scale", request["scale"])
     metadata(scene, request)
     scene["terrablender_publication"] = request["publication"]
+    scene["terrablender_scale"] = request["scale"]
     scene["terrablender_sources"] = json.dumps(request["sources"], ensure_ascii=False)
-    for filename in request["assets"]:
-        with bpy.data.libraries.load(filename, link=False) as (available, imported):
-            imported.collections = available.collections
-        for collection in imported.collections:
-            if collection is not None:
-                scene.collection.children.link(collection)
-    if not scene.objects:
-        raise ValueError("Generate a building or import terrain before assembling a scene.")
+    wanted = {part["key"]: part for part in request["parts"]}
+    present = set()
+    for collection in list(scene.collection.children):
+        key = collection.get("terrablender_part")
+        if key is None:
+            continue
+        if key in wanted and key not in present and collection.get("terrablender_version") == wanted[key]["version"]:
+            present.add(key)
+            scale_objects(collection.all_objects, previous / request["scale"])
+        else:
+            remove_collection(collection)
+    for key, part in wanted.items():
+        if key in present:
+            continue
+        if part["placement"]:
+            collection = bpy.data.collections.new("Placed assets")
+            collection["terrablender_plan"] = part["placement"]["plan"]
+            place_assets(part["placement"], collection)
+            added = [collection]
+        else:
+            added = append_collections(part["file"])
+            inner = {child for collection in added for child in collection.children_recursive}
+            added = [collection for collection in added if collection not in inner]
+        for collection in added:
+            collection["terrablender_part"] = key
+            collection["terrablender_version"] = part["version"]
+            scene.collection.children.link(collection)
+            scale_objects(collection.all_objects, factor)
+    bpy.ops.outliner.orphans_purge(do_local_ids=True, do_linked_ids=True, do_recursive=True)
     bpy.context.view_layer.update()
     save(Path(request["output"]))
 
 
+PREVIEW_FACES = 5000
+IMPORTERS = {".glb": "gltf", ".gltf": "gltf", ".fbx": "fbx", ".obj": "obj", ".stl": "stl", ".ply": "ply"}
+
+
+def import_objects(path, scene):
+    """Bring a model file into the scene and return its objects."""
+    path = Path(path)
+    if path.suffix.lower() == ".blend":
+        bpy.ops.wm.open_mainfile(filepath=str(path), load_ui=False)
+        scene = bpy.context.scene
+        return scene, list(scene.objects)
+    before = set(bpy.data.objects)
+    match IMPORTERS[path.suffix.lower()]:
+        case "gltf":
+            bpy.ops.import_scene.gltf(filepath=str(path))
+        case "fbx":
+            bpy.ops.import_scene.fbx(filepath=str(path))
+        case "obj":
+            bpy.ops.wm.obj_import(filepath=str(path))
+        case "stl":
+            bpy.ops.wm.stl_import(filepath=str(path))
+        case "ply":
+            bpy.ops.wm.ply_import(filepath=str(path))
+    return scene, [obj for obj in bpy.data.objects if obj not in before]
+
+
+def base_color(material, cache):
+    """(linear colour, image pixels or None) of a material's base colour, without using image files twice."""
+    import numpy as np
+
+    if material is None:
+        return (0.6, 0.6, 0.6), None
+    if material.name in cache:
+        return cache[material.name]
+    color, pixels = tuple(material.diffuse_color[:3]), None
+    shader = next((node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED"), None) \
+        if material.use_nodes and material.node_tree else None
+    if shader:
+        socket = shader.inputs["Base Color"]
+        color = tuple(socket.default_value[:3])
+        node = socket.links[0].from_node if socket.links else None
+        seen = 0
+        while node is not None and node.type != "TEX_IMAGE" and seen < 8:
+            linked = next((item for item in node.inputs if item.links), None)
+            node = linked.links[0].from_node if linked else None
+            seen += 1
+        if node is not None and node.image and node.image.size[0]:
+            image = node.image
+            pixels = np.array(image.pixels[:], np.float32).reshape(image.size[1], image.size[0], image.channels)
+    cache[material.name] = color, pixels
+    return cache[material.name]
+
+
+def srgb(values):
+    import numpy as np
+
+    values = np.clip(values, 0, 1)
+    return np.where(values <= 0.0031308, values * 12.92, 1.055 * values ** (1 / 2.4) - 0.055)
+
+
+def mesh_preview(objects, path):
+    """Triangles with one colour each, as the views draw them; returns the face count."""
+    import numpy as np
+
+    graph = bpy.context.evaluated_depsgraph_get()
+    triangles, colors, cache, faces = [], [], {}, 0
+    for obj in objects:
+        if obj.type not in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            continue
+        evaluated = obj.evaluated_get(graph)
+        mesh = evaluated.to_mesh()
+        if mesh is None or not mesh.polygons:
+            continue
+        mesh.calc_loop_triangles()
+        count = len(mesh.loop_triangles)
+        faces += len(mesh.polygons)
+        points = np.empty(len(mesh.vertices) * 3, np.float32)
+        mesh.vertices.foreach_get("co", points)
+        matrix = np.array(evaluated.matrix_world)
+        points = points.reshape(-1, 3) @ matrix[:3, :3].T + matrix[:3, 3]
+        corner = np.empty(count * 3, np.int32)
+        mesh.loop_triangles.foreach_get("vertices", corner)
+        loops = np.empty(count * 3, np.int32)
+        mesh.loop_triangles.foreach_get("loops", loops)
+        slot = np.empty(count, np.int32)
+        mesh.loop_triangles.foreach_get("material_index", slot)
+        color = np.full((count, 3), 0.6, np.float32)
+        uv = None
+        if mesh.uv_layers.active:
+            uv = np.empty(len(mesh.loops) * 2, np.float32)
+            mesh.uv_layers.active.data.foreach_get("uv", uv)
+            uv = uv.reshape(-1, 2)[loops].reshape(-1, 3, 2).mean(axis=1) % 1.0
+        painted = mesh.color_attributes.active_color if len(mesh.color_attributes) else None
+        for index in np.unique(slot):
+            material = mesh.materials[index] if index < len(mesh.materials) else None
+            plain, pixels = base_color(material, cache)
+            chosen = slot == index
+            if pixels is not None and uv is not None:
+                height, width = pixels.shape[:2]
+                at = uv[chosen]
+                color[chosen] = pixels[(at[:, 1] * (height - 1)).astype(int), (at[:, 0] * (width - 1)).astype(int), :3]
+            else:
+                color[chosen] = srgb(np.array(plain))
+        if painted is not None and all(item is None for _, item in cache.values()) and any(
+                material and material.use_nodes and any(node.type in {"VERTEX_COLOR", "ATTRIBUTE"}
+                                                        for node in material.node_tree.nodes) for material in mesh.materials):
+            values = np.empty(len(painted.data) * 4, np.float32)
+            painted.data.foreach_get("color_srgb", values)
+            color = values.reshape(-1, 4)[loops if painted.domain == "CORNER" else corner, :3].reshape(-1, 3, 3).mean(axis=1)
+        triangles.append(points[corner].reshape(-1, 3, 3))
+        colors.append(np.clip(color * 255, 0, 255).astype(np.uint8))
+        evaluated.to_mesh_clear()
+    if not triangles:
+        raise ValueError("The asset contains no visible mesh.")
+    triangles, colors = np.concatenate(triangles).astype(np.float32), np.concatenate(colors)
+    np.savez_compressed(path, triangles=triangles, colors=colors)
+    return faces
+
+
+def mesh_bounds(objects):
+    """World bounds of the evaluated meshes."""
+    import numpy as np
+
+    graph = bpy.context.evaluated_depsgraph_get()
+    corners = []
+    for obj in objects:
+        if obj.type in {"MESH", "CURVE", "SURFACE", "FONT", "META"}:
+            evaluated = obj.evaluated_get(graph)
+            matrix = np.array(evaluated.matrix_world)
+            corners.append(np.array([tuple(corner) for corner in evaluated.bound_box]) @ matrix[:3, :3].T + matrix[:3, 3])
+    if not corners:
+        raise ValueError("The file contains no mesh.")
+    corners = np.concatenate(corners)
+    return corners.min(axis=0), corners.max(axis=0)
+
+
+def library(request):
+    """Save one library asset: its own .blend, a GLB and the preview mesh."""
+    from mathutils import Matrix
+
+    asset, directory = request["asset"], Path(request["directory"])
+    scene = new_scene()
+    if request.get("geometry"):
+        geometry = request["geometry"]
+        holder = bpy.data.collections.new(asset["name"])
+        scene.collection.children.link(holder)
+        materials = {role: make_material(role.replace("_", " ").title(), request["colors"][role], role)
+                     for role in sorted(set(geometry["roles"]))}
+        for role, material in materials.items():
+            shader = material.node_tree.nodes.get("Principled BSDF")
+            shader.inputs["Roughness"].default_value = {"glass": 0.08, "paint": 0.3, "metal": 0.4, "light": 0.2}.get(role, 0.8)
+            shader.inputs["Metallic"].default_value = 0.8 if role == "metal" else 0.0
+            if role == "light":
+                shader.inputs["Emission Color"].default_value = material.diffuse_color
+                shader.inputs["Emission Strength"].default_value = 0.5
+        objects = [make_mesh(asset["name"], geometry, holder, materials)]
+    else:
+        scene, objects = import_objects(request["file"], scene)
+    kept = []
+    for obj in objects:
+        if obj.type == "CAMERA":
+            bpy.data.objects.remove(obj, do_unlink=True)
+        else:
+            kept.append(obj)
+    objects = kept
+    bpy.context.view_layer.update()
+    faces = sum(len(obj.data.polygons) for obj in objects if obj.type == "MESH")
+    if request.get("faces") and faces > request["faces"]:
+        for obj in objects:
+            if obj.type == "MESH":
+                modifier = obj.modifiers.new("Reduce", "DECIMATE")
+                modifier.ratio = request["faces"] / faces
+        apply_modifiers(objects)
+    if request.get("color"):
+        material = make_material("Surface", request["color"], "surface")
+        for obj in objects:
+            if obj.type == "MESH" and not obj.data.materials and not len(obj.data.color_attributes):
+                obj.data.materials.append(material)
+    for obj in objects:
+        # Scans and AI models carry their colours in the vertices; a material shows and exports them.
+        if obj.type == "MESH" and not any(obj.data.materials) and len(obj.data.color_attributes):
+            material = bpy.data.materials.new(f"{obj.name} colours")
+            material.use_nodes = True
+            node = material.node_tree.nodes.new("ShaderNodeVertexColor")
+            node.layer_name = obj.data.color_attributes[0].name
+            shader = material.node_tree.nodes["Principled BSDF"]
+            material.node_tree.links.new(node.outputs["Color"], shader.inputs["Base Color"])
+            shader.inputs["Roughness"].default_value = 0.7
+            obj.data.materials.clear()
+            obj.data.materials.append(material)
+    if request.get("place"):
+        # Stand the model on the ground at the origin, turned and sized as asked.
+        roots = [obj for obj in objects if obj.parent is None]
+        turn = Matrix.Rotation(-request["turn"], 4, "Z")
+        for obj in roots:
+            obj.matrix_basis = turn @ obj.matrix_basis
+        bpy.context.view_layer.update()
+        low, high = mesh_bounds(objects)
+        size = request["height"] / max(high[2] - low[2], 1e-6) if request.get("height") else 1.0
+        move = Matrix.Diagonal((size, size, size, 1.0)) @ Matrix.Translation(
+            (-(low[0] + high[0]) / 2, -(low[1] + high[1]) / 2, -low[2]))
+        for obj in roots:
+            obj.matrix_basis = move @ obj.matrix_basis
+        bpy.context.view_layer.update()
+    # Everything belongs to one collection, which the city scene copies.
+    collection = bpy.data.collections.new(asset["name"])
+    for obj in objects:
+        for user in list(obj.users_collection):
+            user.objects.unlink(obj)
+        collection.objects.link(obj)
+    for other in list(bpy.data.collections):
+        if other is not collection and not other.all_objects:
+            bpy.data.collections.remove(other)
+    scene.collection.children.link(collection)
+    collection["terrablender_asset"] = asset["id"]
+    collection["terrablender_category"] = asset["category"]
+    collection["terrablender_settings"] = json.dumps(request["settings"], ensure_ascii=False)
+    for image in bpy.data.images:
+        if image.source == "FILE" and not image.packed_file:
+            try:
+                image.pack()
+            except RuntimeError as error:
+                print(f"The image {image.name} could not be packed: {error}")
+    bpy.context.view_layer.update()
+    low, high = (corner.tolist() for corner in mesh_bounds(objects))
+    faces = mesh_preview(objects, directory / "preview.npz")
+    if faces > PREVIEW_FACES:
+        # The views draw many copies: they get a reduced mesh, the asset itself stays complete.
+        reduced = []
+        for obj in objects:
+            if obj.type == "MESH":
+                modifier = obj.modifiers.new("Preview", "DECIMATE")
+                modifier.ratio = PREVIEW_FACES / faces
+                reduced.append((obj, modifier))
+        bpy.context.view_layer.update()
+        mesh_preview(objects, directory / "preview.npz")
+        for obj, modifier in reduced:
+            obj.modifiers.remove(modifier)
+        bpy.context.view_layer.update()
+    save(directory / "asset.blend")
+    if bpy.ops.export_scene.gltf(filepath=str(directory / "asset.glb"), export_format="GLB",
+                                 export_apply=True) != {"FINISHED"}:
+        raise RuntimeError("Blender could not export the asset GLB.")
+    (directory / "asset.json").write_text(json.dumps({
+        "size_m": [round(high[axis] - low[axis], 4) for axis in range(3)], "low": low, "high": high, "faces": faces,
+        "objects": len(objects)}), encoding="utf-8")
+
+
+def apply_modifiers(objects):
+    """Replace meshes by their evaluated form."""
+    graph = bpy.context.evaluated_depsgraph_get()
+    for obj in objects:
+        if obj.type == "MESH" and obj.modifiers:
+            mesh = bpy.data.meshes.new_from_object(obj.evaluated_get(graph))
+            obj.modifiers.clear()
+            obj.data = mesh
+
+
 if __name__ == "__main__":
     specification = json.loads(Path(sys.argv[sys.argv.index("--") + 1]).read_text(encoding="utf-8"))
-    {"asset": build_asset, "terrain": build_terrain, "assemble": assemble}[specification["operation"]](specification)
+    {"asset": build_asset, "terrain": build_terrain, "sync": sync,
+     "library": library}[specification["operation"]](specification)

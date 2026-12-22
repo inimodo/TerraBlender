@@ -189,6 +189,63 @@ void main() {
 """
 
 
+# Map features lie on the terrain: moving them slightly towards the viewer keeps them from flickering.
+MAP_VERTEX = "#version 330\n" + CAMERA + """
+in vec3 position;
+in vec4 color;
+out vec4 rgba;
+void main() {
+    vec4 place = project(position);
+    place.z -= 0.004 * place.w;
+    gl_Position = place;
+    rgba = color;
+}
+"""
+
+MAP_FRAGMENT = """#version 330
+in vec4 rgba;
+out vec4 pixel;
+void main() { pixel = rgba; }
+"""
+
+# Placed library assets: one mesh drawn at many positions, turned clockwise from north.
+INSTANCE_PLACE = """
+in vec4 place;
+in float heading;
+in uint number;
+vec3 world(vec3 p) {
+    float s = sin(heading), c = cos(heading);
+    return place.xyz + place.w * vec3(p.x * c + p.y * s, p.y * c - p.x * s, p.z);
+}
+"""
+
+INSTANCE_VERTEX = "#version 330\n" + CAMERA + INSTANCE_PLACE + """
+in vec3 position, color;
+uniform uint chosen;
+out vec3 rgb;
+void main() {
+    gl_Position = project(world(position));
+    rgb = number == chosen ? mix(color, vec3(1.0, 0.85, 0.45), 0.6) : color;
+}
+"""
+
+INSTANCE_FRAGMENT = """#version 330
+in vec3 rgb;
+out vec4 pixel;
+void main() { pixel = vec4(rgb, 1.0); }
+"""
+
+INSTANCE_PICK_VERTEX = "#version 330\n" + CAMERA + INSTANCE_PLACE + """
+in vec3 position;
+uniform uint offset;
+flat out uint index;
+void main() {
+    gl_Position = project(world(position));
+    index = number + offset;
+}
+"""
+
+
 class MeshRenderer:
     def __init__(self):
         options = {"backend": "egl"} if sys.platform.startswith("linux") else {}
@@ -210,6 +267,10 @@ class MeshRenderer:
             self.batch = self.ctx.program(vertex_shader=BATCH_VERTEX, fragment_shader=BATCH_FRAGMENT)
             self.batch_picker = self.ctx.program(vertex_shader=BATCH_PICK_VERTEX,
                                                  fragment_shader=BATCH_PICK_FRAGMENT)
+            self.map = self.ctx.program(vertex_shader=MAP_VERTEX, fragment_shader=MAP_FRAGMENT)
+            self.instanced = self.ctx.program(vertex_shader=INSTANCE_VERTEX, fragment_shader=INSTANCE_FRAGMENT)
+            self.instance_picker = self.ctx.program(vertex_shader=INSTANCE_PICK_VERTEX,
+                                                    fragment_shader=BATCH_PICK_FRAGMENT)
 
     def resources(self, mesh):
         key = id(mesh)
@@ -230,6 +291,27 @@ class MeshRenderer:
             state.filter = moderngl.NEAREST, moderngl.NEAREST
             entry = {"vao": vao, "pick": pick, "texture": None, "state": state, "version": None,
                      "release": [vao, pick, buffer, state]}
+            self.meshes[key] = mesh, entry
+            return mesh, entry
+        if mesh.kind == "map":
+            count = len(mesh.triangles)
+            vertices = np.empty(count * 3, dtype=[("position", "f4", 3), ("color", "u1", 4)])
+            vertices["position"] = mesh.triangles.reshape(-1, 3)
+            vertices["color"] = np.repeat(mesh.rgba, 3, axis=0)
+            buffer = self.ctx.buffer(vertices.tobytes())
+            vao = self.ctx.vertex_array(self.map, [(buffer, "3f 4f1", "position", "color")])
+            entry = {"vao": vao, "pick": None, "texture": None, "release": [vao, buffer]}
+            self.meshes[key] = mesh, entry
+            return mesh, entry
+        if mesh.kind == "instances":
+            buffer = self.ctx.buffer(np.ascontiguousarray(mesh.triangles, dtype="f4"))
+            places = self.ctx.buffer(reserve=max(1, len(mesh)) * mesh.INSTANCE.itemsize, dynamic=True)
+            vao = self.ctx.vertex_array(self.instanced, [
+                (buffer, "3f 3f", "position", "color"), (places, "4f 1f 1u /i", "place", "heading", "number")])
+            pick = self.ctx.vertex_array(self.instance_picker, [
+                (buffer, "3f 12x", "position"), (places, "4f 1f 1u /i", "place", "heading", "number")])
+            entry = {"vao": vao, "pick": pick, "texture": None, "places": places, "drawn": 0,
+                     "release": [vao, pick, buffer, places]}
             self.meshes[key] = mesh, entry
             return mesh, entry
         if getattr(mesh, "kind", "flat") == "textured":
@@ -327,7 +409,7 @@ class MeshRenderer:
         entry["state"].write(padded.tobytes())
         entry["version"] = version
 
-    def render(self, meshes, camera, width, height, statuses, selected, status_colors, state_version=None):
+    def render(self, meshes, camera, width, height, statuses, selected, status_colors, state_version=None, imagery=True):
         with self.ctx:
             self.allocate(width, height)
             self.prune(meshes)
@@ -335,10 +417,26 @@ class MeshRenderer:
             self.fbo.use()
             self.fbo.clear(0.0, 0.0, 0.0, 0.0)
             self.ctx.enable_only(moderngl.DEPTH_TEST)
-            for program in (self.flat, self.terrain, self.textured, self.batch):
+            for program in (self.flat, self.terrain, self.textured, self.batch, self.map, self.instanced):
                 self.set_camera(program, camera, width, height)
-            for mesh in meshes:
+            # Map features are translucent and drawn last, over everything they do not lie behind.
+            for mesh in sorted(meshes, key=lambda mesh: mesh.kind == "map"):
                 _, entry = self.resources(mesh)
+                if mesh.kind == "map":
+                    self.ctx.enable(moderngl.BLEND)
+                    self.ctx.blend_func = (moderngl.SRC_ALPHA, moderngl.ONE_MINUS_SRC_ALPHA,
+                                           moderngl.ONE, moderngl.ONE)
+                    entry["vao"].render()
+                    self.ctx.disable(moderngl.BLEND)
+                    continue
+                if mesh.kind == "instances":
+                    places = mesh.visible(camera, 0.94 * min(width, height))
+                    entry["drawn"] = len(places)
+                    if len(places):
+                        entry["places"].write(places.tobytes())
+                        self.instanced["chosen"].value = mesh.selected_number(selected)
+                        entry["vao"].render(instances=len(places))
+                    continue
                 if mesh.kind == "batch":
                     self.update_state(mesh, entry, statuses, selected, status_colors, state_version)
                     entry["state"].use(1)
@@ -346,7 +444,7 @@ class MeshRenderer:
                     entry["vao"].render()
                     continue
                 if getattr(mesh, "kind", "flat") == "terrain":
-                    self.terrain["textured"].value = entry["texture"] is not None
+                    self.terrain["textured"].value = imagery and entry["texture"] is not None
                     self.terrain["height_range"].value = mesh.height_range
                     if entry["texture"]:
                         entry["texture"].use(0)
@@ -381,9 +479,18 @@ class MeshRenderer:
             self.ctx.enable_only(moderngl.DEPTH_TEST)
             self.set_camera(self.picker, camera, width, height)
             self.set_camera(self.batch_picker, camera, width, height)
+            self.set_camera(self.instance_picker, camera, width, height)
             self.identities = [None]
             for mesh in meshes:
                 _, entry = self.resources(mesh)
+                if mesh.kind == "map":
+                    continue
+                if mesh.kind == "instances":
+                    self.instance_picker["offset"].value = len(self.identities)
+                    self.identities.extend(mesh.identities)
+                    if entry["drawn"]:
+                        entry["pick"].render(instances=entry["drawn"])
+                    continue
                 if mesh.kind == "batch":
                     self.batch_picker["offset"].value = len(self.identities)
                     self.identities.extend(mesh.ids)

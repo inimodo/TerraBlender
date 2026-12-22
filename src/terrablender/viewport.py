@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import math
 import logging
-from dataclasses import dataclass, replace
+import time
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from PIL import Image
@@ -16,6 +17,11 @@ from PySide6.QtWidgets import QWidget
 from .gl_view import MeshRenderer, triangle_buffer
 from .heights import MISMATCH_WARNING_M
 from .street_imagery import merge_catalogues, photo_positions
+from .game_terrain import game_scale
+from .generation import off_ground
+from .map_data import load_map, map_key
+from .map_view import map_layers
+from .placement import load_instances
 from .terrain import elevation_at, grid_mesh, read_grid
 from .preview_cache import PreviewCache
 from .geo import Region, WGS84
@@ -52,6 +58,10 @@ def building_status(row: dict) -> str:
     if row["active_version"]:
         return "Generated" if row["asset_source"] == row["source_id"] else "Source changed"
     return "Pending"
+
+
+FLY_SPEED_RANGE = 0.5, 5000.0      # metres per second
+FLY_SPEED_STEP = 1.25               # one mouse wheel notch
 
 
 @dataclass
@@ -208,6 +218,7 @@ class TerrainMesh:
     texture: np.ndarray | None
     height_range: tuple
     fallback: DisplayMesh
+    plain: DisplayMesh | None = None    # the painter fallback without imagery
     building_id = None
     kind = "terrain"
     colors = ()
@@ -236,7 +247,10 @@ class TerrainMesh:
         else:
             c_vertices, c_faces, c_uv, c_normals = coarse
             fallback = cls.software_mesh(c_vertices, c_faces, c_uv, c_normals, texture, (low, high))
-        return cls(vertices, triangles.astype(np.uint32), normals, uv, texture, (low, high), fallback)
+        plain = None
+        if texture is not None and coarse is not None:
+            plain = cls.software_mesh(c_vertices, c_faces, c_uv, c_normals, None, (low, high))
+        return cls(vertices, triangles.astype(np.uint32), normals, uv, texture, (low, high), fallback, plain)
 
     @staticmethod
     def software_mesh(vertices, faces, uv, normals, texture, height_range):
@@ -275,6 +289,12 @@ class SceneSnapshot:
     photos: list | None = None
     photo_positions: np.ndarray | None = None
     area: np.ndarray | None = None
+    game_terrain: dict | None = None    # the generated terrain's record and report
+    placement: dict | None = None       # the published asset placement
+    map_summary: str = ""
+    scale: float = 1.0                  # X of the 1:X game scale
+    terrain_tiles: list = field(default_factory=list)   # extents of the source elevation
+    off_ground: dict | None = None      # generated buildings that do not stand on the current elevation
 
 
 def area_outline(bounds, settings, grid, per_edge=48) -> np.ndarray | None:
@@ -316,7 +336,9 @@ def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
             step = max(1, int(np.ceil(max(samples.shape) / 96)))
             coarse = grid_mesh(samples[::step, ::step], tile["bounds"], (0.0, 0.0), normals=True)
             with np.load(directory / tile["mesh"], allow_pickle=False) as arrays:
-                texture = directory / tile["texture"] if tile.get("texture") else None
+                # Generated chunks keep a small copy of their texture for the preview.
+                image = tile.get("preview_texture") or tile.get("texture")
+                texture = directory / image if image else None
                 normals = arrays["normals"] if "normals" in arrays.files else None
                 meshes.append(TerrainMesh.create(arrays["vertices"], arrays["faces"], arrays["uv"], texture,
                                                  coarse, normals, height_range))
@@ -342,6 +364,37 @@ class SceneLoader:
     def close(self):
         self.previews.close()
 
+    def terrain(self, directory, keep):
+        """The grid of a terrain directory; its meshes are cached under (directory, "terrain")."""
+        grid_key, key = (directory, "grid"), (directory, "terrain")
+        keep.update((grid_key, key))
+        if grid_key not in self.cache:
+            self.cache[grid_key] = read_grid(directory)
+        if key not in self.cache:
+            self.cache[key] = load_terrain_meshes(directory, self.cache[grid_key])
+        return self.cache[grid_key]
+
+    def map(self, project, terrain, grid, keep, warnings, progress):
+        """OpenStreetMap features as source layers, and a line of text about them."""
+        key = map_key(project)
+        if not key:
+            return [], ""
+        cache_key = "map", key, terrain
+        keep.add(cache_key)
+        try:
+            if cache_key not in self.cache:
+                if progress:
+                    progress("Preparing map data")
+                data = load_map(project)
+                heights = [tile["array"] for tile in grid["tiles"] if tile["has_elevation"]] if grid else []
+                floor = min((float(np.nanmin(values)) for values in heights), default=0.0)
+                self.cache[cache_key] = map_layers(data, grid, floor), data.summary()
+            return self.cache[cache_key]
+        except Exception as error:
+            logging.warning("Map data unavailable: %s", error)
+            warnings.append(f"Map data unavailable. {error}")
+            return [], ""
+
     def read(self, project, progress=None) -> SceneSnapshot:
         buildings = project.building_summaries()
         source, output, warnings = [], [], []
@@ -352,23 +405,24 @@ class SceneLoader:
         directory = None
         if terrain:
             directory = project.file(terrain["path"])
-            grid_key = directory, "grid"
-            keep.add(grid_key)
-            if grid_key not in self.cache:
-                self.cache[grid_key] = read_grid(directory)
-            grid = self.cache[grid_key]
-            key = directory, "terrain"
-            keep.add(key)
-            if key not in self.cache:
-                self.cache[key] = load_terrain_meshes(directory, grid)
-            source.extend(self.cache[key])
-            output.extend(self.cache[key])
+            grid = self.terrain(directory, keep)
+            source.extend(self.cache[directory, "terrain"])
             spacings = [tile["spacing"] for tile in grid["tiles"] if tile.get("spacing")]
             terrain_info = {
                 "tiles": len(grid["tiles"]),
-                "vertices": sum(len(mesh.vertices) for mesh in self.cache[key]),
+                "vertices": sum(len(mesh.vertices) for mesh in self.cache[directory, "terrain"]),
                 "spacing": min(min(spacing) for spacing in spacings) if spacings else None,
             }
+        # The output shows generated results only: the terrain tool's terrain, assets and placed objects.
+        game_terrain = project.state("game_terrain")
+        if game_terrain:
+            generated = project.file(game_terrain["path"])
+            try:
+                self.terrain(generated, keep)
+                output.extend(self.cache[generated, "terrain"])
+            except (OSError, ValueError) as error:
+                logging.warning("Generated terrain unavailable: %s", error)
+                warnings.append(f"Generated terrain unavailable. {error}")
         for building in buildings:
             building["display_status"] = building_status(building)
         # All source buildings as one batch, built in parallel and cached in the project.
@@ -407,6 +461,22 @@ class SceneLoader:
                 logging.warning("Preview of building %s failed: %s", identity, error)
                 building["display_status"] = "Preview unavailable"
                 warnings.append(f"{building['name']} preview unavailable. {error}")
+        ground_key = "ground", tuple(row["asset_path"] for row in buildings if row["asset_path"]), str(directory)
+        keep.add(ground_key)
+        if ground_key not in self.cache:
+            self.cache[ground_key] = off_ground(project, grid)
+        off = self.cache[ground_key]
+        placement = project.state("placement")
+        if placement and placement.get("path"):
+            key = placement["path"], "placement"
+            keep.add(key)
+            try:
+                if key not in self.cache:
+                    self.cache[key] = load_instances(project, placement)
+                output.extend(self.cache[key])
+            except (OSError, ValueError, KeyError) as error:
+                logging.warning("Placed assets unavailable: %s", error)
+                warnings.append(f"Placed assets unavailable. {error}")
         photos, positions = None, None
         street = project.state("street_imagery")
         settings = project.settings()
@@ -422,10 +492,15 @@ class SceneLoader:
             except Exception as error:
                 logging.warning("Street imagery unavailable: %s", error)
                 warnings.append(f"Street imagery unavailable. {error}")
+        layers, map_summary = self.map(project, terrain["path"] if terrain else None, grid, keep, warnings, progress)
         bounds = None
-        if source:
-            minima = np.min([mesh.vertices.min(axis=0) for mesh in source if len(mesh.vertices)], axis=0)
-            maxima = np.max([mesh.vertices.max(axis=0) for mesh in source if len(mesh.vertices)], axis=0)
+        # Roads and rivers reach far beyond the downloaded area, so the map frames the view only on its own.
+        framing = [mesh for mesh in source + [mesh for mesh in output if mesh.kind == "terrain"] if len(mesh.vertices)] \
+            or [mesh for mesh in layers if len(mesh.vertices)]
+        source.extend(layers)
+        if framing:
+            minima = np.min([mesh.vertices.min(axis=0) for mesh in framing], axis=0)
+            maxima = np.max([mesh.vertices.max(axis=0) for mesh in framing], axis=0)
             bounds = tuple(map(float, minima)), tuple(map(float, maxima))
         area_key = ("area", json.dumps([settings.get("region"), settings.get("crs"), settings.get("origin")]),
                     terrain["path"] if terrain else None)
@@ -447,7 +522,9 @@ class SceneLoader:
             maxima = np.maximum(points[:, :2].max(axis=0), bounds[1][:2]) if bounds else points[:, :2].max(axis=0)
             bounds = (float(minima[0]), float(minima[1]), floor), (float(maxima[0]), float(maxima[1]), ceiling)
         return SceneSnapshot(buildings, source, output, warnings, bounds, terrain_info, mismatch,
-                             photos, positions, area)
+                             photos, positions, area, game_terrain, placement, map_summary, game_scale(settings),
+                             [{"bounds": tile["bounds"], "has_elevation": True} for tile in (grid or {}).get("tiles", [])
+                              if tile["has_elevation"]], off)
 
 
 @dataclass
@@ -479,6 +556,7 @@ class Viewport(QWidget):
     picked = Signal(object, bool)
     photo_picked = Signal(object)
     camera_changed = Signal(object)
+    fly_speed_changed = Signal(float)
 
     def __init__(self, *, source: bool, parent=None):
         super().__init__(parent)
@@ -490,11 +568,15 @@ class Viewport(QWidget):
         self.bounds = None
         self.hits = []
         self.flying = False
+        self.fly_speed = None       # metres per second once chosen with the wheel; until then from the view distance
+        self.last_step = 0.0
         self.keys = set()
         self.pan_at = None
         self.renderer = None
         self.software_only = False
-        self.layers = {"terrain": True, "buildings": True, "photos": True, "area": True}
+        self.layers = {"terrain": True, "imagery": True, "buildings": True, "photos": True, "area": True,
+                       "assets": True, "map_roads": True, "map_areas": True, "map_objects": True}
+        self.scale = 1.0            # X of the 1:X game scale, shown in the output view
         self.state_version = 0
         self.area = None
         self.photos, self.photo_xyz = [], np.zeros((0, 4))
@@ -526,8 +608,13 @@ class Viewport(QWidget):
         self.update()
 
     def visible_meshes(self):
-        terrain, buildings = self.layers["terrain"], self.layers["buildings"]
-        return [mesh for mesh in self.meshes if (terrain if mesh.kind == "terrain" else buildings)]
+        def layer(mesh):
+            return {"terrain": "terrain", "instances": "assets"}.get(mesh.kind) or getattr(mesh, "layer", "buildings")
+        return [mesh for mesh in self.meshes if self.layers[layer(mesh)]]
+
+    def set_scale(self, scale):
+        self.scale = scale
+        self.update()
 
     @property
     def renderer_name(self):
@@ -591,7 +678,7 @@ class Viewport(QWidget):
                 width, height = max(1, round(self.width() * ratio)), max(1, round(self.height() * ratio))
                 image = self.renderer.render(meshes, self.camera, width, height,
                                              self.statuses, self.selected, STATUS_COLORS,
-                                             state_version=self.state_version)
+                                             state_version=self.state_version, imagery=self.layers["imagery"])
                 image.setDevicePixelRatio(ratio)
                 painter.drawImage(0, 0, image)
             except Exception:
@@ -611,10 +698,12 @@ class Viewport(QWidget):
 
     def empty_message(self):
         return ("Import buildings or elevation data, or choose an area" if self.source
-                else "Generate a building to preview its Blender asset")
+                else "Nothing generated yet.\nCreate the terrain, generate buildings or place assets.")
 
     def controls_text(self):
-        return ("W A S D move · Q / E height · Shift faster · Esc release" if self.flying
+        speed = self.flight_speed()
+        return (f"Speed {speed:,.{0 if speed >= 10 else 1}f} m/s (scroll) · W A S D move · Q / E height · "
+                "Shift faster · Esc release" if self.flying
                 else "Left-click select · Middle-drag pan · Scroll zoom · Right-click fly")
 
     def paint_area(self, painter):
@@ -698,14 +787,25 @@ class Viewport(QWidget):
                 best = distance, index
         return self.photos[best[1]] if best else None
 
+    def grid_text(self, spacing):
+        if self.source or self.scale == 1:
+            return f"{spacing:g} m grid"
+        return f"Scale 1:{self.scale:g} · grid {spacing:g} m = {spacing / self.scale:.4g} m in game"
+
     def paint_overlay(self, painter, spacing):
         font = painter.font()
         font.setPointSizeF(max(7.5, font.pointSizeF() - 1))
         painter.setFont(font)
         controls = self.controls_text()
         metrics = painter.fontMetrics()
+        grid = self.grid_text(spacing)
+        if metrics.horizontalAdvance(controls) + metrics.horizontalAdvance(grid) + 40 > self.width():
+            if self.flying:
+                controls = f"Speed {self.flight_speed():,.0f} m/s (scroll)"
+            else:
+                controls = "Right-click fly"
         for text, rect, align in ((controls, QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignLeft),
-                                  (f"{spacing:g} m grid", QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignRight)):
+                                  (grid, QRectF(10, self.height() - 26, self.width() - 20, 18), Qt.AlignmentFlag.AlignRight)):
             width = metrics.horizontalAdvance(text) + 14
             x = rect.left() - 7 if align == Qt.AlignmentFlag.AlignLeft else rect.right() - width + 7
             if align == Qt.AlignmentFlag.AlignRight and x < 20 + metrics.horizontalAdvance(controls):
@@ -748,12 +848,35 @@ class Viewport(QWidget):
             drawings.append((depth, identity, xs[triangle].tolist(), ys[triangle].tolist(), color,
                              float(batch.shade[triangle])))
 
+    def software_triangles(self, triangles, colors, identities, drawings):
+        """Loose coloured triangles for the painter: colours per triangle, one identity for all or per triangle."""
+        xs, ys, depths = self.projection(triangles.reshape(-1, 3))
+        xs, ys, depths = xs.reshape(-1, 3), ys.reshape(-1, 3), depths.reshape(-1, 3)
+        chosen = np.flatnonzero((depths > 0.1).all(axis=1) & (xs.max(axis=1) >= 0) & (xs.min(axis=1) <= self.width())
+                                & (ys.max(axis=1) >= 0) & (ys.min(axis=1) <= self.height()))
+        mean_depth = depths[chosen].mean(axis=1)
+        if len(chosen) > self.SOFTWARE_TRIANGLES:
+            nearest = np.argpartition(mean_depth, self.SOFTWARE_TRIANGLES)[:self.SOFTWARE_TRIANGLES]
+            chosen, mean_depth = chosen[nearest], mean_depth[nearest]
+        for triangle, depth in zip(chosen.tolist(), mean_depth.tolist()):
+            r, g, b = (int(value) for value in colors[triangle][:3])
+            identity = identities[triangle] if identities is not None else None
+            drawings.append((depth, identity, xs[triangle].tolist(), ys[triangle].tolist(), f"#{r:02x}{g:02x}{b:02x}", 1.0))
+
     def paint_software(self, painter, meshes=None):
         drawings = []
         for mesh in self.meshes if meshes is None else meshes:
             if mesh.kind == "batch":
                 self.software_batch(mesh, drawings)
                 continue
+            if mesh.kind == "map":
+                self.software_triangles(mesh.triangles, mesh.rgba, None, drawings)
+                continue
+            if mesh.kind == "instances":
+                self.software_triangles(*mesh.nearest(self.camera), drawings)
+                continue
+            if mesh.kind == "terrain" and not self.layers["imagery"] and mesh.plain:
+                mesh = mesh.plain
             mesh = getattr(mesh, "fallback", mesh)
             xs, ys, depths = self.projection(mesh.vertices)
             if np.all(depths <= 0.1) or np.all(xs < 0) or np.all(xs > self.width()) \
@@ -790,7 +913,20 @@ class Viewport(QWidget):
         self.camera_changed.emit(replace(self.camera))
         self.update()
 
+    def flight_speed(self):
+        """Flying speed in metres per second."""
+        return self.fly_speed or min(FLY_SPEED_RANGE[1], max(7.5, self.camera.distance * 0.375))
+
+    def set_fly_speed(self, speed):
+        self.fly_speed = max(FLY_SPEED_RANGE[0], min(FLY_SPEED_RANGE[1], float(speed)))
+        self.update()
+
     def wheelEvent(self, event):
+        if self.flying:
+            # While flying the wheel sets the speed; the view distance stays as it is.
+            self.set_fly_speed(self.flight_speed() * FLY_SPEED_STEP ** (event.angleDelta().y() / 120))
+            self.fly_speed_changed.emit(self.fly_speed)
+            return
         forward, _, _ = self.camera.basis()
         delta = self.camera.distance * (1 - 1.12 ** (-event.angleDelta().y() / 120))
         if self.camera.distance - delta >= 0.5:
@@ -810,6 +946,7 @@ class Viewport(QWidget):
                 self.setCursor(Qt.CursorShape.BlankCursor)
                 self.grabMouse()
                 QCursor.setPos(self.mapToGlobal(self.rect().center()))
+                self.last_step = time.monotonic()
                 self.flight_timer.start()
                 self.changed()
         elif button == Qt.MouseButton.MiddleButton and not self.flying:
@@ -879,6 +1016,9 @@ class Viewport(QWidget):
         self.camera.z += vector[2]
 
     def advance(self):
+        # Move by elapsed time, so the speed is the same on slow and fast machines.
+        now = time.monotonic()
+        elapsed, self.last_step = min(0.1, now - self.last_step), now
         key = Qt.Key
         held = self.keys.__contains__
         forward, right, _ = self.camera.basis()
@@ -886,6 +1026,5 @@ class Viewport(QWidget):
         vector = (held(key.Key_W) - held(key.Key_S)) * forward + (held(key.Key_D) - held(key.Key_A)) * right \
             + (held(key.Key_E) - held(key.Key_Q)) * up
         if np.any(vector):
-            speed = max(0.12, self.camera.distance * 0.006) * (3 if held(key.Key_Shift) else 1)
-            self.move_camera(vector * speed)
+            self.move_camera(vector * self.flight_speed() * (3 if held(key.Key_Shift) else 1) * elapsed)
             self.changed()

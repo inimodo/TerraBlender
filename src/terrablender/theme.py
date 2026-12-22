@@ -91,7 +91,8 @@ QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextBrowser {{
 QLineEdit:focus, QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QPlainTextEdit:focus {{
     border-color: {c['accent']}; }}
 QLineEdit:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled {{ color: {c['faint']}; }}
-QComboBox {{ padding-right: 24px; min-height: 18px; }}
+QComboBox {{ padding-right: 2px; min-height: 18px; }}
+QComboBox::down-arrow {{ image: url("{(RESOURCES / 'icons' / 'chevron.svg').as_posix()}"); width: 13px; height: 13px; }}
 QComboBox:hover {{ border-color: {c['faint']}; }}
 QComboBox::drop-down {{ border: 0; width: 22px; }}
 QComboBox QAbstractItemView {{ background: {c['raised']}; border: 1px solid {c['border_strong']};
@@ -107,6 +108,7 @@ QDockWidget::title {{ background: {c['panel']}; padding: 7px 10px; border-bottom
 QFrame#panel, QFrame#viewPanel {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 8px; }}
 QFrame#panelHeader {{ background: transparent; border: 0; border-bottom: 1px solid {c['border']};
     border-top-left-radius: 8px; border-top-right-radius: 8px; }}
+QFrame#card {{ background: {c['raised']}; border: 1px solid {c['accent']}; border-radius: 6px; }}
 QFrame#notice {{ background: {c['warning_soft']}; border: 1px solid #5c4521; border-radius: 6px; }}
 QFrame#welcomeCard {{ background: {c['panel']}; border: 1px solid {c['border']}; border-radius: 12px; }}
 QFrame#separator {{ background: {c['border']}; max-height: 1px; border: 0; }}

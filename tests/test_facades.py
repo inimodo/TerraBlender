@@ -231,7 +231,7 @@ def test_photographic_facade_generation(tmp_path, monkeypatch, openings):
         "openings": mode, "balconies": "ai" if mode == "ai" else "none"}},
                     [row["id"]])
     assert Worker(project).run_pending()
-    [job] = project.jobs()
+    [job] = [job for job in project.jobs() if job["kind"] == "generate"]
     assert job["state"] == "succeeded", job["error"]
     [row] = project.buildings()
     options = json.loads(row["asset_settings"])
@@ -526,3 +526,47 @@ def test_openings_skip_facades_at_the_wrong_scale():
     assert openings_from_candidates(rgba, south, tiny + real, rejected=rejected) == []
     assert rejected[SCALE_SKIPPED] == 1
     assert len(openings_from_candidates(rgba, south, real)) == 4
+
+
+@pytest.mark.parametrize("pitch, roll", [(0.0, 0.0), (18.0, -4.0), (-12.0, 6.0)])
+def test_tilt_of_a_panorama_is_measured(pitch, roll):
+    """Helmet cameras lean; the vertical edges of the houses around them show by how much."""
+    from terrablender.facades import panorama_tilt
+
+    width, height = 2048, 1024
+    camera = Camera(0, 0, 2.2, math.radians(30), math.radians(pitch), math.radians(roll), None, "equirectangular", width, height)
+    longitude, latitude = np.meshgrid(((np.arange(width) + 0.5) / width - 0.5) * 2 * math.pi, (0.5 - (np.arange(height) + 0.5) / height)
+                                      * math.pi)
+    forward, right, up = camera.basis()
+    rays = ((np.cos(latitude) * np.cos(longitude))[..., None] * forward + (np.cos(latitude) * np.sin(longitude))[..., None] * right
+            + np.sin(latitude)[..., None] * up)
+    image = np.full((height, width), 210, np.uint8)
+    # A street canyon: walls 6 m to the left and right with a window grid, 15 m high.
+    with np.errstate(divide="ignore", invalid="ignore"):
+        for side in (-1, 1):
+            distance = side * 6 / rays[..., 0]
+            along, z = distance * rays[..., 1], 2.2 + distance * rays[..., 2]
+            wall = (distance > 0) & (z > 0) & (z < 15) & (np.abs(along) < 60)
+            window = (along % 3 > 1) & (z % 3 > 1.2)
+            image[wall] = np.where(window, 60, 150)[wall]
+        image[(rays[..., 2] < 0) & (2.2 + 6 / np.abs(rays[..., 0]) * rays[..., 2] < 0)] = 95
+    found = panorama_tilt(Image.fromarray(image))
+    assert found is not None
+    assert math.degrees(found[0]) == pytest.approx(pitch, abs=0.7) and math.degrees(found[1]) == pytest.approx(roll, abs=0.7)
+    assert panorama_tilt(Image.new("L", (width, height), 128)) is None
+
+
+def test_tilt_is_cached_and_respects_photo_rotation(tmp_path):
+    """Phones store upright photos sideways with an EXIF note; the tilt belongs to the upright photo."""
+    from terrablender.facades import measured_tilt
+
+    camera = Camera(WIDTH / 2, -14.0, 1.6, 0.0, math.radians(8), math.radians(2), math.radians(65), "perspective", 960, 720)
+    upright = Image.fromarray(render(camera))
+    reported = Camera(**{**camera.__dict__, "pitch": 0.0, "roll": 0.0})
+    exif = Image.Exif()
+    exif[0x0112] = 6                                        # shown after a quarter turn clockwise
+    upright.rotate(90, expand=True).save(tmp_path / "photo.jpg", quality=95, exif=exif)
+    pitch, roll = measured_tilt(tmp_path / "photo.jpg", reported, tmp_path / "cache")
+    assert math.degrees(pitch) == pytest.approx(8, abs=1) and math.degrees(roll) == pytest.approx(2, abs=1)
+    (tmp_path / "photo.jpg").unlink()
+    assert measured_tilt(tmp_path / "photo.jpg", reported, tmp_path / "cache") == pytest.approx([pitch, roll])

@@ -4,14 +4,25 @@
 
 Generate a detailed, game-ready 3D recreation of any selected town or geographic region using freely available geographic and photographic data. Prioritize street-level appearance and editable, engine-independent Blender output for later use in Unity or other engines. No raw LiDAR processing is required.
 
+## Workflow (user decision, 2026-12-22)
+
+TerraBlender is a world-creation tool. Input data (elevation, orthophotos, buildings, OpenStreetMap, street photos) is collected and shown raw in the source view. The user then creates the world step by step, and only generated results appear in the output view:
+
+1. **Terrain tool:** game-ready terrain from the available data, and the 1:X game scale (Größenverhältnis) for the whole output.
+2. **Building tool:** houses, bridges and other large CityGML structures (Texture2LoD3 pipeline).
+3. **Asset library:** the user's own small and movable objects (cars, trash cans, poles, traffic lights, trees), saved per project.
+4. **Asset placement:** selectable placement plans compiled from orthophotos, street photos and OpenStreetMap. Plans and assets can be updated at any time and the output follows.
+
+`output/city.blend` is never exported by hand: every change updates it in the background. Every tool reports its progress in the Jobs panel.
+
 ## Core application
 
 - Python desktop UI (PySide6), with a functional layout and minimal decoration.
 - New/open project: let users choose a working directory; keep the project portable and self-contained.
 - Select a geographic area on an interactive map, or import user-provided data.
-- Left 3D viewport: default top-down view of elevation, orthophotos and low-LoD building shapes; red = pending, green = generated. Indicate selection, processing and failures distinctly.
-- Right 3D viewport: show generated assets and materials from the current Blender output.
-- Both views support selection and mouse-look fly mode (right-click, W/A/S/D, Q/E, Shift; Esc releases the mouse).
+- Left 3D viewport: default top-down view of elevation, orthophotos, OpenStreetMap map data and low-LoD building shapes; red = pending, green = generated. Indicate selection, processing and failures distinctly.
+- Right 3D viewport: show only generated results (terrain, buildings, placed assets) as in the current Blender output.
+- Both views support selection and mouse-look fly mode (right-click, W/A/S/D, Q/E, wheel sets the speed, Shift; Esc releases the mouse).
 - Select one building, a set of buildings, a street or a region. Generate or regenerate geometry, textures or details independently.
 - Show a persistent job queue, per-building status, source coverage, progress, errors and GPU assignment.
 
@@ -24,7 +35,9 @@ Generate a detailed, game-ready 3D recreation of any selected town or geographic
         elevation/ orthophotos/ osm/ citygml/ street_imagery/
       assets/
         buildings/<stable-id>/     # Geometry, textures, metadata, versions
-        terrain/ roads/ vegetation/
+        terrain/<version>/         # Chunks, textures, heightmap, report
+        library/<asset-id>/        # The user's assets, with versions
+        placements/<version>/      # Resolved positions of placed assets
       cache/
         camera_poses/ segmentation/ depth_maps/
       output/
@@ -82,6 +95,7 @@ Use provider adapters, caching, rate limits and coverage checks. Support finishe
   - 2026-12-21: Balconies from AI segmentation: slab and railing geometry with photographed fronts, balcony doors, projection as a labelled setting; scale-consistency check skips misprojected façades. Open: façade projection quality for 360° helmet-camera sequences (Nordbahnviertel test).
 - [ ] **M6 — Game detail:** Local AI segmentation, window/door/balcony geometry, PBR materials, roof textures, missing-detail completion, LODs and collision meshes.
 - [ ] **M7 — City scale:** Roads, vegetation, street furniture, geographic tiles, multi-GPU scheduling, recovery and large-area performance.
+  - 2026-12-22: Map data in the source view, terrain tool with chunks, heightmap and game scale, asset library (templates, 3D files, Blender editing, Shap-E), placement plans (OpenStreetMap, street photos and orthophoto with Grounding DINO, labelled estimates), bridges and other CityGML structures, automatic incremental `city.blend`. Open: road and kerb geometry, LODs and collision for assets, traffic sign types, validation of detections on more areas and on CUDA devices.
 - [ ] **M8 — Release:** Test Blender output and Unity interchange, document install/setup, providers, limitations and project portability.
 
 ## Acceptance criteria

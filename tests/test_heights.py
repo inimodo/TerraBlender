@@ -171,8 +171,10 @@ def test_generation_and_terrain_rebuild_follow_height_reference(tmp_path):
     assert min(heights) == pytest.approx(170, abs=0.01)
     assert max(heights) == pytest.approx(182, abs=0.01)
     terrain = project.state("terrain")
-    assert os.path.basename(terrain["path"]) == project.jobs()[0]["id"]
-    assert (project.file(terrain["path"]) / "terrain.blend").is_file()
+    [resampled] = [job for job in project.jobs() if job["kind"] == "rebuild_terrain"]
+    assert os.path.basename(terrain["path"]) == resampled["id"]
+    # Raw elevation stays an input: the output only shows terrain made with the terrain tool.
+    assert not project.state("game_terrain")
 
 
 def test_import_saves_the_viewport_preview(tmp_path):

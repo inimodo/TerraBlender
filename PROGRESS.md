@@ -403,3 +403,32 @@
   - In the offscreen benchmark, the remaining UI pauses come from the software renderer; the GPU path was not measurable in Cloud.
   - Live Overpass downloads were not measurable because the host is blocked in Cloud.
 - **Next:** profile on the user's 1,400-tile project and a Windows GPU machine; consider lxml parsing and a binary surface format if parsing remains the bottleneck.
+
+## 2026-12-22 — World-creation workflow: map data, terrain tool, assets, placement, automatic Blender scene
+
+- Request: easier flying, a source view with all raw inputs, an output view with generated results only, no manual Blender export, a terrain tool with a 1:X scale, generation of bridges and other large structures, an asset library and asset placement plans that can be updated later. The user also allowed any number of local AI models. `TASK.md` now records this workflow.
+- Flying: the wheel sets the speed (shown in the view, shared by both views, saved between sessions). All other controls are unchanged.
+- Source view: OpenStreetMap roads, railways, water, green areas, trees and street furniture (`fetch_map` job, `map_data.py`, `map_view.py`) as separate layers. Choosing a project area downloads them together with the buildings. The orthophoto can be hidden.
+- Output view: only generated terrain, buildings and placed assets. The raw elevation no longer appears there. Projects made before this version keep their terrain in the output until it is generated again.
+- Automatic scene: `scene_sync.py` compares wanted and published parts; a coalesced `sync_scene` job exchanges only changed parts in `output/city.blend` and keeps collections the user added. The previous file stays when an update fails.
+- Terrain tool: `game_terrain.py` (even grid, chunks, smoothing, gap filling with a reported share, ground under buildings, levelled roads, orthophoto or map-painted texture, 16-bit heightmap). The game scale is applied when the Blender scene is written; project coordinates stay in real metres.
+- CityGML: bridges, tunnels and other constructions are imported and generated without windows or balconies. Geometry without semantic surfaces is read, using the finest level of detail.
+- Asset library: `asset_templates.py` (20 templates, 23 starter assets), import of 3D files, editing in Blender with automatic update on save, and AI creation with Shap-E (`asset_ai.py`). Shap-E replaced the first choice, TripoSG, whose source was not available here; Hunyuan3D is not used because its licence excludes the EU.
+- Placement: `placement_plan.py` compiles plans from map data, street photos (Grounding DINO boxes, triangulated sight lines) and the orthophoto, with separately marked estimates. Object identities are stable, so edits survive updates. `placement.py` assigns assets; adding an asset does not need a new compilation. `detection.py` offers a standard and a large detector and caches detections per image.
+- Interface: Terrain, Building, Assets and Placement panels as tabs on the left, matching toolbar buttons (Ctrl+1 to Ctrl+4), progress of the latest job in each panel, scene status above the output view, editing of single placed objects by clicking them. A banner lists generated buildings that no longer stand on the ground after elevation data changed. Layouts saved by earlier versions are ignored once. Combo boxes show an arrow.
+- Changed as well: `viewport.py`, `gl_view.py` (map and instanced drawing), `terrain.py`, `generation.py`, `project.py`, `jobs.py`, `blender_worker.py`, `providers.py`, `segmentation.py`, `region_picker.py`, `project_files.py`, `workshop.py`, `theme.py`, `ui.py`, `pyproject.toml` (`diffusers` in the `ai` extra), `scripts/install_ai.bat`, README and tests.
+- Camera tilt of 360° photos: `facades.panorama_tilt` measures it from vertical image lines and caches it per photo. Helmet panoramas in Vienna lean by 2° to 20° although their metadata reports none. Placement and façade matching use it. Photos with an EXIF rotation are now read upright in placement.
+- Shap-E: the renderer is read from the complete weights file (weights only, no code execution), because its safetensors copy lacks the tables that build the mesh. Height and direction of imported and AI assets can be changed later under **Change…** (`adjust` mode).
+- **Tests:** 76 passed, 1 skipped; pyflakes clean. New: `tests/test_world.py` (9 tests), panorama tilt, tilt cache with EXIF rotation.
+- **Checks on real Vienna data (4 CPU cores, no GPU, Blender as the `bpy` module):**
+  - Terrain 7.8 s, 23 starter assets about 10 s, placement plan with 1,065 objects 0.1 s, scale change 1.1 s, one regenerated building with scene update 1.7 s.
+  - The whole workflow was run in the real window (offscreen) on a project from before this version: map download, terrain, starter library, plan, asset saved outside the app, scale 1:3. All jobs succeeded.
+  - AI plan from 12 panoramas and 9 orthophoto tiles: 39 objects. The 5 photographed street lamps are 1 to 12 m from mapped ones, median 3.2 m (7.3 m over 7 lamps without tilt). This is a small sample.
+  - Façade camera matching on 8 panoramas, with and without measured tilt: the same single match is accepted; the starting pose fits clearly better in 2 and slightly worse in 6. No façade improvement is claimed.
+  - Shap-E made a usable bench from the words "a park bench" in 12 steps, 102 s on the CPU. The photo mode was not run.
+- **Known issues:**
+  - Not tested here: CUDA devices, Windows, the Blender desktop app (saving was simulated) and the large detector's speed. Memory figures in the interface are estimates.
+  - Objects from street photos can be several metres off, because the photo positions themselves are. A photo find within 10 m of a mapped object of the same kind counts as that object, so a real second one nearby is left out.
+  - Shap-E shapes are coarse. TripoSG was considered but not included.
+  - Roads are part of the terrain texture and grading; there is no separate road or kerb geometry.
+- **Next:** run on the user's GPU machine with real Blender; check detections in more areas; improve photo positions; road and kerb geometry; LODs and collision shapes for assets.

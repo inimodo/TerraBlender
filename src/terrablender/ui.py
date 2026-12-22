@@ -15,11 +15,11 @@ from PySide6.QtCore import (
     QAbstractTableModel, QItemSelection, QItemSelectionModel, QModelIndex, QObject, QRunnable, QSettings,
     QSignalBlocker, QSize, Qt, QThreadPool, QTimer, QUrl, Signal,
 )
-from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence
+from PySide6.QtGui import QAction, QColor, QDesktopServices, QFont, QKeySequence, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView, QComboBox, QDialog, QDockWidget, QFileDialog, QFrame, QHBoxLayout, QHeaderView,
     QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox, QPlainTextEdit,
-    QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTableWidget, QTableWidgetItem, QToolBar,
+    QPushButton, QSizePolicy, QSplitter, QStackedWidget, QTabBar, QTableWidget, QTableWidgetItem, QToolBar,
     QToolButton, QTreeView, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 import numpy as np
@@ -31,13 +31,21 @@ from . import __version__, dialogs, theme
 from .geo import Region, WGS84, local_geometry
 from .heights import vertical_setting
 from .project import JOB_LABELS, Project
-from .providers import OSM_LIMIT_KM2
+from .providers import OSM_LIMIT_KM2, STRUCTURE_LABELS, structure_of
 from .area_map import DEFAULT_BASEMAP
+from .game_terrain import game_scale, signature, terrain_options
+from .library import edit_file, edited_assets
+from .library_panel import LibraryPanel
+from .map_data import GROUPS, map_key
+from .placement import PLACEMENT_PREFIX
+from .placement_panel import PlacementPanel, placement_id
 from .project_files import ProjectFilesPanel
 from .region_picker import RegionPicker
 from .street_imagery import ATTRIBUTION as STREET_ATTRIBUTION, area_km2
+from .scene_sync import scene_is_current
 from .system import background_flags, find_blender
 from .terrain import TERRAIN_DETAIL, geographic_bounds
+from .terrain_panel import TerrainPanel
 from .theme import COLORS, dot, icon
 from .viewport import STATUS_COLORS, SceneLoader, Viewport
 from .workshop import BuildingWorkshop, input_mesh
@@ -94,6 +102,9 @@ def natural_key(text):
             for part in re.split(r"(\d+)", text) if part]
 
 
+LAYOUT_VERSION = 2          # raised when panels are added, so that older saved layouts are not restored
+
+
 class BuildingModel(QAbstractTableModel):
     """The building list as a virtual model: only visible rows are drawn, so 100,000+ buildings stay fast."""
 
@@ -123,7 +134,7 @@ class BuildingModel(QAbstractTableModel):
             return None
         row = self.rows[index.row()]
         if role == Qt.ItemDataRole.DisplayRole:
-            return row["name"] if index.column() == 0 else row["display_status"]
+            return (row["name"].strip() or row["external_id"]) if index.column() == 0 else row["display_status"]
         if role == Qt.ItemDataRole.UserRole:
             return row["id"]
         if role == Qt.ItemDataRole.DecorationRole and index.column() == 1:
@@ -197,7 +208,7 @@ class MainWindow(QMainWindow):
         self.setWindowIcon(theme.app_icon())
         self.resize(1480, 920)
         self.setMinimumSize(900, 600)
-        self.setDockOptions(QMainWindow.DockOption.AnimatedDocks | QMainWindow.DockOption.AllowTabbedDocks)
+        self.setDockOptions(QMainWindow.DockOption.AllowTabbedDocks)
         self.preferences = QSettings(QSettings.Format.IniFormat, QSettings.Scope.UserScope, "TerraBlender", "TerraBlender")
         self.project = None
         self.scene = None
@@ -209,7 +220,7 @@ class MainWindow(QMainWindow):
         self.job_signature = None
         self.scene_revision = None
         self.scene_task = None
-        self.dismissed_notice = None
+        self.dismissed_notice = self.dismissed_ground = None
         self.scene_loader = SceneLoader()
         self.scene_signals = SceneSignals(self)
         self.scene_signals.ready.connect(self.scene_loaded)
@@ -218,6 +229,8 @@ class MainWindow(QMainWindow):
         self.scene_duration = 0.0
         self.output_by_building = {}
         self.workshop_key = None
+        self.selected_object = None     # the placed asset that is selected in the output
+        self.edits_checked, self.edits_tried = 0.0, {}
         self.auto_done = set()
         self.thread_pool = QThreadPool(self)
         self.thread_pool.setMaxThreadCount(1)
@@ -235,23 +248,49 @@ class MainWindow(QMainWindow):
         self.jobs_dock = self.dock("Jobs", self.queue_panel(), Qt.DockWidgetArea.BottomDockWidgetArea)
         self.files_panel = ProjectFilesPanel()
         self.files_panel.building_requested.connect(self.show_building)
-        self.files_dock = self.dock("Project Files", self.files_panel, Qt.DockWidgetArea.RightDockWidgetArea)
-        self.tabifyDockWidget(self.buildings_dock, self.files_dock)
+        self.files_dock = self.dock("Project Files", self.files_panel, beside=self.buildings_dock)
         self.buildings_dock.raise_()
         self.workshop = BuildingWorkshop()
         self.workshop.settings_changed.connect(self.save_generation_settings)
         self.workshop.workshop_changed.connect(self.save_workshop_state)
         self.workshop.generate_requested.connect(self.generate_from_workshop)
-        self.workshop_dock = self.dock("Building", self.workshop, Qt.DockWidgetArea.LeftDockWidgetArea)
-        self.workshop_dock.hide()
+        self.terrain_panel = TerrainPanel()
+        self.terrain_panel.generate_requested.connect(lambda options: self.enqueue("generate_terrain", {"options": options}))
+        self.terrain_panel.options_changed.connect(self.save_terrain_options)
+        self.terrain_panel.scale_changed.connect(self.save_scale)
+        self.library_panel = LibraryPanel()
+        self.library_panel.asset_requested.connect(lambda payload: self.enqueue("library_asset", payload))
+        self.library_panel.edit_requested.connect(self.edit_in_blender)
+        self.library_panel.library_changed.connect(self.request_sync)
+        self.placement_panel = PlacementPanel()
+        self.placement_panel.compile_requested.connect(lambda plan: self.enqueue("update_plan", {"plan": plan}))
+        self.placement_panel.placement_changed.connect(self.request_sync)
+        self.placement_panel.failed.connect(lambda text: self.statusBar().showMessage(text, 10000))
+        # The order of the tabs is the order of the work.
+        self.terrain_dock = self.dock("Terrain", self.terrain_panel, Qt.DockWidgetArea.LeftDockWidgetArea)
+        self.workshop_dock = self.dock("Building", self.workshop, beside=self.terrain_dock)
+        self.library_dock = self.dock("Assets", self.library_panel, beside=self.workshop_dock)
+        self.placement_dock = self.dock("Placement", self.placement_panel, beside=self.library_dock)
+        self.tool_docks = {"terrain": self.terrain_dock, "buildings": self.workshop_dock, "library": self.library_dock,
+                           "place": self.placement_dock}
+        for panel in (self.terrain_panel, self.library_panel, self.placement_panel):
+            panel.job.cancel_requested.connect(self.cancel_job)
+        self.terrain_dock.raise_()
         self.view_menu.addSeparator()
+        self.view_menu.addAction(self.terrain_dock.toggleViewAction())
         self.view_menu.addAction(self.workshop_dock.toggleViewAction())
+        self.view_menu.addAction(self.library_dock.toggleViewAction())
+        self.view_menu.addAction(self.placement_dock.toggleViewAction())
         self.view_menu.addAction(self.buildings_dock.toggleViewAction())
         self.view_menu.addAction(self.files_dock.toggleViewAction())
         self.view_menu.addAction(self.jobs_dock.toggleViewAction())
         self.create_status_bar()
+        saved_speed = float(self.preferences.value("view/fly_speed", 0) or 0)
         for view in (self.source, self.output):
             view.picked.connect(self.select_in_view)
+            view.fly_speed_changed.connect(self.share_fly_speed)
+            if saved_speed > 0:
+                view.set_fly_speed(saved_speed)
         self.source.photo_picked.connect(lambda photo: dialogs.photo_dialog(self, self.project, photo))
         self.source.camera_changed.connect(lambda camera: self.sync_camera(self.output, camera))
         self.output.camera_changed.connect(lambda camera: self.sync_camera(self.source, camera))
@@ -292,7 +331,7 @@ class MainWindow(QMainWindow):
         self.download_actions = {
             intent: self.action(label + "…", lambda intent=intent: self.choose_area(intent), icon_name, None, tip)
             for intent, (label, tip), icon_name in zip(RegionPicker.DOWNLOADS, RegionPicker.DOWNLOADS.values(),
-                                                         ("buildings", "terrain", "photo", "camera"))}
+                                                         ("buildings", "map", "terrain", "photo", "camera"))}
         self.attribution_action = self.action("Data sources and attribution…", self.show_attributions, "source",
                                               None, "Providers, licences and required attributions")
         self.settings_action = self.action("Project settings…", self.edit_settings, "settings", "Ctrl+,",
@@ -304,10 +343,20 @@ class MainWindow(QMainWindow):
                               for stage, name in (("geometry", "Geometry"), ("materials", "Materials"),
                                                   ("details", "Façade details"),
                                                   ("photos", "Photographic façades"))}
-        self.assemble_action = self.action("Assemble Blender scene", lambda: self.enqueue("assemble", {}), "assemble",
-                                           "Ctrl+B", "Rebuild output/city.blend from the published assets")
-        self.rebuild_terrain_action = self.action("Rebuild terrain", lambda: self.enqueue("rebuild_terrain", {}),
-                                                  "terrain", None, "Resample the terrain at the current detail")
+        self.assemble_action = self.action("Rebuild Blender scene", lambda: self.enqueue("assemble", {}), "assemble", "Ctrl+B",
+                                           "Write output/city.blend from scratch. Normally it is kept up to date by itself; a rebuild "
+                                           "drops your own additions to the file")
+        self.open_scene_action = self.action("Open city.blend in Blender", self.open_scene, "export", None,
+                                             "Open the automatically updated scene")
+        self.tool_actions = {
+            "terrain": self.action("Terrain", lambda: self.show_tool("terrain"), "terrain", "Ctrl+1", "Create the terrain and set the game scale"),
+            "buildings": self.action("Buildings", lambda: self.show_tool("buildings"), "buildings", "Ctrl+2",
+                                     "Generate houses, bridges and other large structures"),
+            "library": self.action("Assets", lambda: self.show_tool("library"), "library", "Ctrl+3",
+                                   "Create and manage cars, lamps, trees and other objects"),
+            "place": self.action("Placement", lambda: self.show_tool("place"), "place", "Ctrl+4", "Place assets with a placement plan")}
+        self.rebuild_terrain_action = self.action("Resample elevation data", lambda: self.enqueue("rebuild_terrain", {}),
+                                                  "terrain", None, "Read the source rasters again at the current detail")
         self.heights_action = self.action("Align building heights…", self.align_heights, "layers", None,
                                           "Choose the height reference of CityGML buildings")
         self.copy_blend_action = self.action("Save city.blend as…", self.copy_blend, "export")
@@ -321,8 +370,8 @@ class MainWindow(QMainWindow):
         self.link_action.setChecked(True)
         self.link_action.setToolTip("Move both views together")
         self.layer_actions = {}
-        for layer, text in (("terrain", "Show terrain"), ("buildings", "Show buildings"),
-                            ("photos", "Show street photos")):
+        for layer, text in (("terrain", "Show terrain"), ("imagery", "Show orthophoto"), ("buildings", "Show buildings"),
+                            ("assets", "Show placed assets"), ("photos", "Show street photos")):
             action = QAction(text, self)
             action.setCheckable(True)
             action.setChecked(True)
@@ -358,10 +407,12 @@ class MainWindow(QMainWindow):
         data.addSeparator()
         data.addActions([self.heights_action, self.rebuild_terrain_action])
         build = bar.addMenu("&Generate")
+        build.addActions(list(self.tool_actions.values()))
+        build.addSeparator()
         build.addAction(self.generate_action)
         build.addActions(list(self.stage_actions.values()))
         build.addSeparator()
-        build.addAction(self.assemble_action)
+        build.addActions([self.open_scene_action, self.assemble_action])
         self.view_menu = bar.addMenu("&View")
         self.view_menu.addActions([self.frame_action, self.link_action])
         self.view_menu.addSeparator()
@@ -413,6 +464,10 @@ class MainWindow(QMainWindow):
         self.download_button.setMenu(download_menu)
         toolbar.addWidget(self.download_button)
         toolbar.addSeparator()
+        # The tools in the order of the work: terrain first, then buildings, then small objects.
+        for action in self.tool_actions.values():
+            toolbar.addAction(action)
+        toolbar.addSeparator()
         self.toolbar_generate = QToolButton()
         self.toolbar_generate.setObjectName("primaryTool")
         self.toolbar_generate.setDefaultAction(self.generate_action)
@@ -426,7 +481,7 @@ class MainWindow(QMainWindow):
         self.export_button.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.export_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(self.export_button)
-        menu.addActions([self.assemble_action, self.copy_blend_action, self.copy_glb_action])
+        menu.addActions([self.open_scene_action, self.copy_blend_action, self.copy_glb_action, self.assemble_action])
         menu.addSeparator()
         menu.addAction(self.files_action)
         self.export_button.setMenu(menu)
@@ -499,7 +554,9 @@ class MainWindow(QMainWindow):
         self.notice_text = label("")
         self.notice_text.setWordWrap(True)
         notice_layout.addWidget(self.notice_text, 1)
-        notice_layout.addWidget(push_button("Align heights…", self.align_heights))
+        self.notice_button = push_button("Align heights…", lambda: self.notice_action())
+        self.notice_action = self.align_heights
+        notice_layout.addWidget(self.notice_button)
         dismiss = tool_button("close", "Dismiss", self.dismiss_notice)
         notice_layout.addWidget(dismiss)
         self.notice.hide()
@@ -508,8 +565,8 @@ class MainWindow(QMainWindow):
         canvases.setChildrenCollapsible(False)
         self.source = Viewport(source=True)
         self.output = Viewport(source=False)
-        canvases.addWidget(self.viewport_panel("Source", "Georeferenced inputs", self.source))
-        canvases.addWidget(self.viewport_panel("Blender output", "Published geometry and materials", self.output))
+        canvases.addWidget(self.viewport_panel("Source", "Collected input data", self.source))
+        canvases.addWidget(self.viewport_panel("Output", "Generated world", self.output))
         canvases.setSizes([600, 600])
         layout.addWidget(canvases, 1)
         return page
@@ -526,12 +583,19 @@ class MainWindow(QMainWindow):
         bar.setContentsMargins(12, 5, 6, 5)
         bar.setSpacing(6)
         bar.addWidget(label(name, "heading"))
-        bar.addWidget(label(description, "faint"), 1)
+        caption = label(description, "faint")
+        bar.addWidget(caption, 1)
+        if not view.source:
+            self.scene_dot, self.scene_status = QLabel(), label("", "muted")
+            bar.addWidget(self.scene_dot)
+            bar.addWidget(self.scene_status)
         layers = tool_button("layers", "Layers")
         layers.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         menu = QMenu(layers)
-        layers_available = (("terrain", "Terrain"), ("buildings", "Buildings")) + (
-            (("photos", "Street photos"), ("area", "Project area")) if view.source else ())
+        layers_available = (("terrain", "Elevation"), ("imagery", "Orthophoto"), ("buildings", "Building shapes"),
+                            *((key, text) for key, (text, _) in GROUPS.items()), ("photos", "Street photos"),
+                            ("area", "Project area")) if view.source else \
+            (("terrain", "Terrain"), ("imagery", "Terrain textures"), ("buildings", "Buildings"), ("assets", "Placed assets"))
         for layer, text in layers_available:
             action = menu.addAction(text)
             action.setCheckable(True)
@@ -545,14 +609,17 @@ class MainWindow(QMainWindow):
         layout.addWidget(view, 1)
         return frame
 
-    def dock(self, title, widget, area):
+    def dock(self, title, widget, area=None, beside=None):
         dock = QDockWidget(title, self)
         dock.setObjectName(f"{title.lower().replace(' ', '_')}Dock")
         dock.setFeatures(QDockWidget.DockWidgetFeature.DockWidgetMovable
                          | QDockWidget.DockWidgetFeature.DockWidgetClosable
                          | QDockWidget.DockWidgetFeature.DockWidgetFloatable)
         dock.setWidget(widget)
-        self.addDockWidget(area, dock)
+        if beside is not None:
+            self.tabifyDockWidget(beside, dock)
+        else:
+            self.addDockWidget(area, dock)
         return dock
 
     def inspector(self):
@@ -677,19 +744,28 @@ class MainWindow(QMainWindow):
         state = self.preferences.value("window/state")
         if geometry is not None:
             self.restoreGeometry(geometry)
-        if state is not None:
-            self.restoreState(state)
-        else:
-            self.resizeDocks([self.buildings_dock], [330], Qt.Orientation.Horizontal)
+        # A layout saved by a version with other panels does not fit and is ignored.
+        if state is None or not self.restoreState(state, LAYOUT_VERSION):
+            self.resizeDocks([self.terrain_dock, self.buildings_dock], [370, 330], Qt.Orientation.Horizontal)
             self.resizeDocks([self.jobs_dock], [190], Qt.Orientation.Vertical)
 
     def showEvent(self, event):
         super().showEvent(event)
         theme.style_window(self)
+        QTimer.singleShot(0, self.hide_stray_tab_bars)
+
+    def hide_stray_tab_bars(self):
+        """Qt leaves the tab bars of earlier dock layouts visible; only the newest one of each group is in use."""
+        seen = set()
+        for bar in reversed(self.findChildren(QTabBar, options=Qt.FindChildOption.FindDirectChildrenOnly)):
+            titles = {bar.tabText(index) for index in range(bar.count())}
+            if titles <= seen:
+                bar.hide()
+            seen |= titles
 
     def closeEvent(self, event):
         self.preferences.setValue("window/geometry", self.saveGeometry())
-        self.preferences.setValue("window/state", self.saveState())
+        self.preferences.setValue("window/state", self.saveState(LAYOUT_VERSION))
         for view in (self.source, self.output):
             view.release_flight()
         self.scene_loader.close()
@@ -748,7 +824,7 @@ class MainWindow(QMainWindow):
         self.project_name.setText(name)
         self.setWindowTitle(f"{name} · TerraBlender")
         self.scene_revision, self.job_signature = None, None
-        self.dismissed_notice = None
+        self.dismissed_notice = self.dismissed_ground = None
         self.selected.clear()
         self.buildings.clear()
         self.output_by_building = {}
@@ -759,8 +835,14 @@ class MainWindow(QMainWindow):
         self.workshop.set_building(None)
         self.search.clear()
         self.notice.hide()
+        self.selected_object = None
+        self.edits_checked, self.edits_tried = 0.0, {}
         for view in (self.source, self.output):
             view.set_scene([], {}, None)
+        self.output.set_scale(game_scale(settings))
+        self.terrain_panel.set_values(terrain_options(project), game_scale(settings))
+        self.library_panel.set_project(project)
+        self.placement_panel.set_project(project)
         self.source.set_photos([], None)
         self.source.set_area(None)
         self.stack.setCurrentIndex(1)
@@ -771,9 +853,107 @@ class MainWindow(QMainWindow):
         self.rebuild_building_list()
         self.files_panel.set_project(project)
         self.worker_failures.discard(project.path)
+        # The scene follows the project; a failed update is left for the user to retry.
+        last = next((job for job in project.jobs() if job["kind"] in {"sync_scene", "assemble"}), None)
+        if not (last and last["state"] == "failed") and not scene_is_current(project):
+            project.request_sync()
         self.refresh()
         if any(job["state"] in {"running", "publishing"} for job in self.jobs.values()):
             self.ensure_worker()
+
+    def share_fly_speed(self, speed):
+        for view in (self.source, self.output):
+            view.set_fly_speed(speed)
+        self.preferences.setValue("view/fly_speed", speed)
+
+    # ----------------------------------------------------------------- tools
+    def show_tool(self, name):
+        dock = self.tool_docks[name]
+        dock.show()
+        dock.raise_()
+
+    def request_sync(self):
+        """The generated world changed: update output/city.blend in the background."""
+        if self.project:
+            self.worker_failures.discard(self.project.path)
+            self.guarded(self.project.request_sync)
+            self.refresh()
+
+    def cancel_job(self, job_id):
+        self.guarded(lambda: self.project.cancel(job_id))
+        self.refresh()
+
+    def save_terrain_options(self, options):
+        if self.project:
+            self.guarded(lambda: self.project.mutate_settings(lambda data: data.__setitem__("terrain_tool", options)))
+            self.update_terrain_panel()
+
+    def save_scale(self, scale):
+        if self.project:
+            self.guarded(lambda: self.project.mutate_settings(lambda data: data.__setitem__("game_scale", scale)))
+            self.output.set_scale(scale)
+            if self.project.state("game_terrain") or self.project.state("scene"):
+                self.request_sync()
+
+    def update_terrain_panel(self):
+        record = self.project.state("game_terrain")
+        options = terrain_options(self.project)
+        outdated = bool(record and record.get("signature") and record["signature"] != signature(self.project, options))
+        self.terrain_panel.set_context(self.project.settings(), self.scene.terrain_tiles if self.scene else [], record, outdated,
+                                       map_key(self.project) is not None)
+
+    def edit_in_blender(self, asset):
+        blender = find_blender()
+        if not blender:
+            QMessageBox.warning(self, "Edit in Blender", "Blender was not found. Install Blender 4.3 or later or set "
+                                "TERRABLENDER_BLENDER.")
+            return
+
+        def start():
+            path = edit_file(self.project, asset)
+            subprocess.Popen([blender, str(path)], cwd=path.parent, stdin=subprocess.DEVNULL)
+            self.statusBar().showMessage(f"{asset['name']} opens in Blender. Save there to update the library.", 10000)
+        self.guarded(start)
+
+    def open_scene(self):
+        blender = find_blender()
+        path = self.project.file("output/city.blend") if self.project else None
+        if path and path.is_file() and blender:
+            self.guarded(lambda: subprocess.Popen([blender, str(path)], cwd=path.parent, stdin=subprocess.DEVNULL))
+
+    def take_over_edits(self, jobs):
+        """Assets saved in Blender become new versions of the library asset."""
+        if time.monotonic() - self.edits_checked < 3:
+            return
+        self.edits_checked = time.monotonic()
+        busy = {json.loads(job["payload"]).get("asset_id") for job in jobs
+                if job["kind"] == "library_asset" and job["state"] in {"queued", "running"}}
+        # A version that failed once is not tried again until the file is saved again.
+        for asset in edited_assets(self.project):
+            path = self.project.path / "assets" / "library" / asset["id"] / "edit" / "asset.blend"
+            stamp = path.stat().st_mtime_ns
+            if asset["id"] not in busy and self.edits_tried.get(asset["id"]) != stamp:
+                self.edits_tried[asset["id"]] = stamp
+                self.project.enqueue("library_asset", {"mode": "edit", "asset_id": asset["id"]})
+
+    def show_tool_jobs(self, jobs):
+        def latest(*kinds):
+            return next((job for job in jobs if job["kind"] in kinds), None)
+        self.terrain_panel.job.set_job(latest("generate_terrain"))
+        self.library_panel.job.set_job(latest("library_asset"))
+        self.placement_panel.job.set_job(latest("update_plan"))
+        sync = latest("sync_scene", "assemble")
+        if sync is None:
+            text, color = "", None
+        elif sync["state"] in {"queued", "running", "publishing"}:
+            text, color = "Waiting to update city.blend" if sync["state"] == "queued" else "Updating city.blend…", JOB_STATE_COLORS["running"]
+        elif sync["state"] == "succeeded":
+            text, color = "city.blend is up to date", JOB_STATE_COLORS["succeeded"]
+        else:
+            text, color = "city.blend was not updated", JOB_STATE_COLORS["failed"]
+        self.scene_status.setText(text)
+        self.scene_status.setToolTip((sync or {}).get("error") or (sync or {}).get("progress") or "")
+        self.scene_dot.setPixmap(dot(color).pixmap(QSize(10, 10)) if color else QPixmap())
 
     def sync_camera(self, target, camera):
         if self.link_action.isChecked():
@@ -818,9 +998,9 @@ class MainWindow(QMainWindow):
                 if choice:
                     self.guarded(lambda: self.project.set_region(picker.bounds))
                     self.enqueue("fetch_street_imagery", {"bounds": picker.bounds, **choice})
-            elif picker.action in {"download", "elevation"}:
+            elif picker.action in {"download", "map", "elevation"}:
                 self.guarded(lambda: self.project.set_region(picker.bounds))
-                self.enqueue("fetch_osm" if picker.action == "download" else "fetch_elevation",
+                self.enqueue({"download": "fetch_osm", "map": "fetch_map", "elevation": "fetch_elevation"}[picker.action],
                              {"bounds": picker.bounds})
             elif picker.action == "select" and self.buildings and settings["crs"]:
                 region = Region(*picker.bounds)
@@ -837,7 +1017,8 @@ class MainWindow(QMainWindow):
                 # The picker disables the option above the Overpass limit and says so next to it.
                 if automatic and Region(*picker.bounds).area_km2() <= OSM_LIMIT_KM2:
                     self.enqueue("fetch_osm", {"bounds": picker.bounds})
-                    self.statusBar().showMessage("Project area saved. Downloading OpenStreetMap buildings.", 6000)
+                    self.enqueue("fetch_map", {"bounds": picker.bounds})
+                    self.statusBar().showMessage("Project area saved. Downloading OpenStreetMap buildings and map data.", 6000)
                     return
                 self.statusBar().showMessage("Project area saved.", 6000)
 
@@ -910,6 +1091,13 @@ class MainWindow(QMainWindow):
         self.notice.hide()
         if self.scene and self.scene.height_mismatch:
             self.dismissed_notice = round(self.scene.height_mismatch["median"], 1)
+        elif self.scene and self.scene.off_ground:
+            self.dismissed_ground = self.scene.off_ground["ids"]
+
+    def regenerate_off_ground(self):
+        ids = self.scene.off_ground["ids"]
+        self.dismiss_notice()
+        self.enqueue("generate", {"stage": "all", "options": {}}, ids)
 
     def edit_settings(self):
         if not self.project:
@@ -926,7 +1114,7 @@ class MainWindow(QMainWindow):
             previous = settings.get("terrain_detail") or "high"
             if changes["terrain_detail"] != previous and self.project.state("terrain"):
                 self.enqueue("rebuild_terrain", {})
-                self.statusBar().showMessage("Rebuilding the terrain at the new detail.", 8000)
+                self.statusBar().showMessage("Reading the elevation data at the new detail.", 8000)
 
         self.guarded(save)
 
@@ -977,8 +1165,7 @@ class MainWindow(QMainWindow):
                                    reframe)
         self.workshop.set_output_summary(self.output_summary(row))
         if reframe:
-            self.workshop_dock.show()
-            self.workshop_dock.raise_()
+            self.show_tool("buildings")
         self.update_workshop_job()
 
     @staticmethod
@@ -1136,6 +1323,8 @@ class MainWindow(QMainWindow):
             self.show_jobs(rows)
             self.auto_step(rows, paused)
             self.update_workshop_job()
+            self.show_tool_jobs(rows)
+        self.guarded(lambda: self.take_over_edits(rows))
         revision = (self.project.path, self.project.revision())
         # While jobs keep changing the project, wait at least three times as long as the last reload took
         # (and a second), so reloading never takes most of the time; when they finish, reload at once.
@@ -1169,6 +1358,10 @@ class MainWindow(QMainWindow):
             if mesh.building_id:
                 self.output_by_building.setdefault(mesh.building_id, []).append(mesh)
         self.workshop.set_photo_count(len(scene.photos or []))
+        self.output.set_scale(scene.scale)
+        self.update_terrain_panel()
+        self.library_panel.refresh()
+        self.placement_panel.refresh()
         self.selected.intersection_update(self.buildings)
         statuses = {identity: row["display_status"] for identity, row in self.buildings.items()}
         self.source.set_scene(scene.source, statuses, scene.bounds)
@@ -1181,8 +1374,11 @@ class MainWindow(QMainWindow):
         self.rebuild_building_list()
         generated = sum(bool(row["active_version"]) for row in scene.buildings)
         counts = f"{len(self.buildings)} buildings · {generated} generated"
+        if scene.placement and scene.placement["count"]:
+            counts += f" · {scene.placement['count']:,} assets placed"
         if scene.photos:
             counts += f" · {len(scene.photos)} street photos"
+        self.status_counts.setToolTip(f"Map data: {scene.map_summary}" if scene.map_summary else "")
         self.status_counts.setText(counts)
         self.status_counts.setVisible(bool(self.buildings or scene.photos))
         settings = self.project.settings()
@@ -1193,7 +1389,7 @@ class MainWindow(QMainWindow):
             detail = TERRAIN_DETAIL.get(settings.get("terrain_detail") or "high", TERRAIN_DETAIL["high"])[0]
             count = info["vertices"]
             vertices = f"{count / 1e6:.1f} M" if count >= 1e6 else f"{count / 1e3:.0f} K" if count >= 1e3 else str(count)
-            self.terrain_badge.setText(f"Terrain {spacing} · {vertices} vertices · {detail}")
+            self.terrain_badge.setText(f"Elevation {spacing} · {vertices} samples · {detail}")
             self.terrain_badge.setToolTip("Finest elevation sample spacing in the project CRS. Change the detail "
                                           "in Project settings.")
         self.terrain_badge.setVisible(bool(info))
@@ -1203,6 +1399,16 @@ class MainWindow(QMainWindow):
             self.notice_text.setText(
                 f"CityGML buildings sit a median {abs(mismatch['median']):.1f} m {direction} the terrain, so they "
                 "may be hidden. The building file and the elevation model probably use different height systems.")
+            self.notice_button.setText("Align heights…")
+            self.notice_action = self.align_heights
+            self.notice.show()
+        elif not mismatch and scene.off_ground and scene.off_ground["ids"] != self.dismissed_ground:
+            count = len(scene.off_ground["ids"])
+            self.notice_text.setText(
+                f"{count:,} generated building{'s do' if count > 1 else ' does'} not stand on the ground (up to "
+                f"{scene.off_ground['largest']:.1f} m off), because the elevation data changed after they were generated.")
+            self.notice_button.setText("Generate again")
+            self.notice_action = self.regenerate_off_ground
             self.notice.show()
         elif not mismatch:
             self.notice.hide()
@@ -1249,6 +1455,12 @@ class MainWindow(QMainWindow):
         self.buildings_dock.raise_()
 
     def select_in_view(self, identity, extend):
+        placed = placement_id(identity)
+        self.selected_object = placed
+        self.placement_panel.show_item(placed)
+        if placed:
+            self.show_tool("place")
+            identity = None
         if not extend:
             self.selected.clear()
         if identity:
@@ -1272,8 +1484,9 @@ class MainWindow(QMainWindow):
             with QSignalBlocker(selection_model):
                 selection_model.select(selection, QItemSelectionModel.SelectionFlag.ClearAndSelect)
             self.building_list.viewport().update()
+        placed = {PLACEMENT_PREFIX + self.selected_object} if self.selected_object else set()
         for view in (self.source, self.output):
-            view.set_selection(self.selected)
+            view.set_selection(self.selected | placed)
         self.show_properties()
         self.update_workshop()
         self.update_actions()
@@ -1284,7 +1497,8 @@ class MainWindow(QMainWindow):
             row = self.buildings[next(iter(self.selected))]
             metadata = json.loads(row["source_metadata"])
             asset = json.loads(row["asset_settings"]) if row["asset_settings"] else {}
-            rows = [("Name", row["name"]), ("Status", row["display_status"]),
+            kind = STRUCTURE_LABELS.get(structure_of(row["properties"]), "Building")
+            rows = [("Name", row["name"]), ("Type", kind), ("Status", row["display_status"]),
                     ("Source", f"{row['provider']} / {row['external_id']}"), ("Stable ID", row["id"]),
                     ("Licence", metadata["licence"])]
             if metadata.get("attribution"):
@@ -1439,6 +1653,8 @@ class MainWindow(QMainWindow):
                        self.files_action, self.logs_action, self.attribution_action,
                        *self.download_actions.values()):
             action.setEnabled(has_project)
+        for panel in (self.terrain_panel, self.library_panel, self.placement_panel):
+            panel.setEnabled(has_project)
         has_terrain = bool(has_project and self.scene and self.scene.terrain_info)
         self.rebuild_terrain_action.setEnabled(has_terrain)
         self.heights_action.setEnabled(has_project and any(row["has_surfaces"] for row in self.buildings.values()))
@@ -1449,7 +1665,8 @@ class MainWindow(QMainWindow):
         for action in self.stage_actions.values():
             action.setEnabled(selected)
         self.pause_button.setEnabled(has_project)
-        self.copy_blend_action.setEnabled(has_project and (self.project.path / "output/city.blend").is_file())
+        for action in (self.copy_blend_action, self.open_scene_action):
+            action.setEnabled(has_project and (self.project.path / "output/city.blend").is_file())
         self.copy_glb_action.setEnabled(len(self.selected) == 1 and bool(
             self.buildings.get(next(iter(self.selected)), {}).get("asset_path")))
         job = self.current_job()
@@ -1495,7 +1712,7 @@ class MainWindow(QMainWindow):
     def show_attributions(self):
         if not self.project:
             return
-        kinds = {"elevation": "Elevation", "orthoimage": "Orthophoto", "buildings": "Buildings"}
+        kinds = {"elevation": "Elevation", "orthoimage": "Orthophoto", "buildings": "Buildings", "map": "Map data"}
         rows = []
         with self.project.connect() as connection:
             for source in connection.execute("SELECT kind, provider, metadata FROM sources ORDER BY imported"):

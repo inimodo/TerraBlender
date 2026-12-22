@@ -183,9 +183,46 @@ def gml_ring(ring: ET.Element, poslist_tags=None, pos_tags=None) -> np.ndarray |
     return None
 
 
-def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint], CRS, int]:
-    """Buildings of a CityGML file with their measured surfaces (rings as N×3 arrays, file coordinates).
+# City objects that become independently generated models, and how the app names them.
+STRUCTURES = {"Building": None, "Bridge": "bridge", "Tunnel": "tunnel", "OtherConstruction": "construction"}
+STRUCTURE_LABELS = {"bridge": "Bridge", "tunnel": "Tunnel", "construction": "Structure"}
+SURFACE_ROLES = {"RoofSurface": "roof", "WallSurface": "wall", "GroundSurface": "ground",
+                 "OuterFloorSurface": "roof", "OuterCeilingSurface": "ground"}
 
+
+def structure_of(properties: dict | str | None) -> str | None:
+    """"bridge", "tunnel" or "construction" for models that are not buildings."""
+    if isinstance(properties, str):
+        properties = json.loads(properties) if '"structure"' in properties else {}
+    return (properties or {}).get("structure")
+
+
+def ring_normal(ring: np.ndarray) -> np.ndarray:
+    after = np.roll(ring, -1, axis=0)
+    normal = np.array([((ring[:, 1] - after[:, 1]) * (ring[:, 2] + after[:, 2])).sum(),
+                       ((ring[:, 2] - after[:, 2]) * (ring[:, 0] + after[:, 0])).sum(),
+                       ((ring[:, 0] - after[:, 0]) * (ring[:, 1] + after[:, 1])).sum()])
+    length = np.linalg.norm(normal)
+    return normal / length if length > 0 else normal
+
+
+def finest_geometry(element: ET.Element) -> list[ET.Element]:
+    """The geometry elements (lod3Geometry, lod2MultiSurface, …) of the highest level of detail, at every
+    depth, so that a lower level is not drawn on top of a higher one."""
+    levels: dict[str, list] = {}
+    for node in element.iter():
+        found = re.match(r"lod([0-4])(?!.*TerrainIntersection)", local_name(node.tag)) if isinstance(node.tag, str) else None
+        if found and len(node):
+            levels.setdefault(found[1], []).append(node)
+    return levels[max(levels)] if levels else []
+
+
+def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint], CRS, int]:
+    """Buildings, bridges and other structures of a CityGML file with their measured surfaces (rings as N×3
+    arrays, file coordinates).
+
+    Bridges and models without surface types get their roof, wall and ground roles from the direction of each
+    surface, and their footprint from the surfaces seen from above.
     The tag names are resolved once per document, so the walk uses the parser's C-level tag filters."""
     root = ET.parse(path).getroot()
     tags = {element.tag for element in root.iter()}
@@ -197,50 +234,74 @@ def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint
     # Leave real compound references (multiple components) intact.
     single = re.fullmatch(r"urn:ogc:def:crs,crs:EPSG::([0-9]+)", source_crs.strip(), re.I)
     crs = CRS.from_epsg(int(single[1])) if single else CRS.from_user_input(source_crs)
-    roles = {tag: role for name, role in (("RoofSurface", "roof"), ("WallSurface", "wall"),
-                                          ("GroundSurface", "ground")) for tag in tags_named(tags, name)}
-    polygon_tags = tags_named(tags, "Polygon")
+    roles = {tag: role for name, role in SURFACE_ROLES.items() for tag in tags_named(tags, name)}
+    polygon_tags = [tag for name in ("Polygon", "Triangle", "PolygonPatch") for tag in tags_named(tags, name)]
     exterior, interior = set(tags_named(tags, "exterior")), set(tags_named(tags, "interior"))
     poslist_tags, pos_tags = tags_named(tags, "posList"), tags_named(tags, "pos")
     name_tags = set(tags_named(tags, "name"))
-    building_tags = set(tags_named(tags, "Building"))
+    structures = {tag: kind for name, kind in STRUCTURES.items() for tag in tags_named(tags, name)}
     results = []
     skipped = 0
+
+    def rings_of(polygon):
+        outer, holes = None, []
+        for boundary in polygon:
+            if boundary.tag not in exterior and boundary.tag not in interior:
+                continue
+            ring = gml_ring(boundary, poslist_tags, pos_tags)
+            if ring is None:
+                continue
+            if boundary.tag in interior:
+                holes.append(ring)
+            elif outer is None:
+                outer = ring
+        return [outer, *holes] if outer is not None else None
+
     for building in root.iter():
-        if building.tag not in building_tags:
+        if building.tag not in structures:
             continue
+        structure = structures[building.tag]
         surfaces = []
         ground = []
+        read = set()
         for surface in building.iter():
             role = roles.get(surface.tag)
             if not role:
                 continue
             for polygon_tag in polygon_tags:
                 for polygon in surface.iter(polygon_tag):
-                    outer, holes = None, []
-                    for boundary in polygon:
-                        if boundary.tag not in exterior and boundary.tag not in interior:
-                            continue
-                        ring = gml_ring(boundary, poslist_tags, pos_tags)
-                        if ring is None:
-                            continue
-                        if boundary.tag in interior:
-                            holes.append(ring)
-                        elif outer is None:
-                            outer = ring
-                    if outer is None:
+                    rings = rings_of(polygon)
+                    if rings is None:
                         continue
-                    surfaces.append({"role": role, "rings": [outer, *holes]})
+                    read.add(polygon)
+                    surfaces.append({"role": role, "rings": rings})
                     if role == "ground":
-                        ground.append(polygonal(Polygon(outer, holes)))
-        footprint = polygonal(unary_union(ground))
+                        ground.append(polygonal(Polygon(rings[0], rings[1:])))
+        properties = {"geometry_source": "CityGML surfaces"}
+        footprint = polygonal(unary_union(ground)) if structure is None else Polygon()
+        if footprint.is_empty:
+            for geometry in finest_geometry(building):
+                for polygon_tag in polygon_tags:
+                    for polygon in geometry.iter(polygon_tag):
+                        rings = None if polygon in read else rings_of(polygon)
+                        if rings is None:
+                            continue
+                        read.add(polygon)
+                        up = ring_normal(rings[0])[2]
+                        surfaces.append({"role": "roof" if up > 0.5 else "ground" if up < -0.5 else "wall", "rings": rings})
+            seen = [polygonal(Polygon(*(lambda rings: (rings[0][:, :2], [ring[:, :2] for ring in rings[1:]]))(surface["rings"])))
+                    for surface in surfaces if surface["role"] != "wall"]
+            footprint = polygonal(unary_union([shape_ for shape_ in seen if not shape_.is_empty]))
+            properties["footprint_source"] = "Surfaces seen from above"
         if footprint.is_empty:
             skipped += 1
             continue
         gid = next((value for key, value in building.attrib.items() if local_name(key) == "id"), None)
         label = next((node.text for node in building if node.tag in name_tags and node.text), None)
         external_id = gid or hashlib.sha256(normalize(footprint).wkb).hexdigest()[:20]
-        results.append(Footprint(external_id, footprint, {"name": label, "geometry_source": "CityGML surfaces"}, surfaces))
+        if structure:
+            properties["structure"] = structure
+        results.append(Footprint(external_id, footprint, {"name": label, **properties}, surfaces))
     return results, crs, skipped
 
 
@@ -357,12 +418,12 @@ def error_page(payload: bytes) -> str:
 
 
 def overpass_query(project: Project, region: Region, refresh: bool, endpoints: Endpoints | None = None,
-                   ) -> tuple[Path, dict]:
-    """Run one cached building query; returns the cached file and its document."""
+                   build_query=None) -> tuple[Path, dict]:
+    """Run one cached query (buildings unless told otherwise); returns the cached file and its document."""
     import ssl
 
-    query = osm_query(region)
-    cached = overpass_cache(project, region)
+    query = (build_query or osm_query)(region)
+    cached = overpass_cache(project, region, build_query)
     if cached.is_file() and not refresh:
         return cached, json.loads(cached.read_text(encoding="utf-8"))
     endpoints = endpoints or Endpoints()
@@ -411,7 +472,7 @@ def overpass_query(project: Project, region: Region, refresh: bool, endpoints: E
     if document.get("remark") and "runtime error" in document["remark"]:
         raise OverpassTooLarge(document["remark"])
     if not isinstance(document, dict) or not isinstance(document.get("elements"), list):
-        raise ValueError("The Overpass response does not contain building data.")
+        raise ValueError("The Overpass response does not contain map data.")
     if document.get("remark"):
         raise ValueError(f"Overpass returned an incomplete result. {document['remark']}")
     # Keep an immutable copy even when the cached query is refreshed.
@@ -453,8 +514,10 @@ def osm_parts(region: Region) -> list[Region]:
 
 
 def download_osm(project: Project, region: Region, refresh: bool = False, check_cancel=lambda: None,
-                 progress=lambda message: None, endpoints: Endpoints | None = None) -> Path:
-    """Download OpenStreetMap buildings for a region of up to OSM_LIMIT_KM2 into one merged file.
+                 progress=lambda message: None, endpoints: Endpoints | None = None,
+                 build_query=None, what: str = "buildings") -> Path:
+    """Download OpenStreetMap buildings (or what ``build_query`` asks for) for a region of up to
+    OSM_LIMIT_KM2 into one merged file.
 
     The region is fetched as separately cached cells, one request at a time, and merged. Large
     areas should be fetched part by part (see ``osm_parts``)."""
@@ -465,13 +528,13 @@ def download_osm(project: Project, region: Region, refresh: bool = False, check_
     while pending:
         check_cancel()
         cell = pending.pop(0)
-        progress(f"Downloading OpenStreetMap buildings, cell {done + 1} of {total}")
+        progress(f"Downloading OpenStreetMap {what}, cell {done + 1} of {total}")
         cached = None
         try:
             for attempt in range(len(OSM_RETRY_WAITS) + 1):
-                fresh = refresh or not overpass_cache(project, cell).is_file()
+                fresh = refresh or not overpass_cache(project, cell, build_query).is_file()
                 try:
-                    cached, document = overpass_query(project, cell, refresh, endpoints)
+                    cached, document = overpass_query(project, cell, refresh, endpoints, build_query)
                     break
                 except OverpassUnavailable as error:
                     if not error.transient or attempt == len(OSM_RETRY_WAITS) or not list(endpoints):
@@ -489,7 +552,7 @@ def download_osm(project: Project, region: Region, refresh: bool = False, check_
                         time.sleep(0.25)
         except OverpassTooLarge:
             if cell.width < 0.002:
-                raise ValueError("Overpass could not return the buildings of a dense cell. "
+                raise ValueError(f"Overpass could not return the {what} of a dense cell. "
                                  "Import a local extract instead.")
             parts = osm_cells_split(cell)
             pending[:0] = parts
@@ -540,8 +603,9 @@ def osm_query(region: Region) -> str:
     return query
 
 
-def overpass_cache(project: Project, region: Region) -> Path:
-    return project.file(f"data/osm/{hashlib.sha256(osm_query(region).encode()).hexdigest()}.json")
+def overpass_cache(project: Project, region: Region, build_query=None) -> Path:
+    query = (build_query or osm_query)(region)
+    return project.file(f"data/osm/{hashlib.sha256(query.encode()).hexdigest()}.json")
 
 
 def import_buildings(project: Project, source: Path, *, source_crs: str | None = None,
@@ -625,7 +689,8 @@ def prepare_import(project_path: str, source: str, source_crs: str | None, licen
               in zip(features, surfaces_of, locals_, usable) if keep]
     for (feature, surfaces, local), footprint, box_ in zip(chosen, footprints, bounds):
         building_id = uuid.uuid5(uuid.NAMESPACE_URL, f"terrablender:{namespace}/{feature.external_id}").hex
-        name = feature.properties.get("name") or f"Building {feature.external_id}"
+        kind_label = STRUCTURE_LABELS.get(structure_of(feature.properties), "Building")
+        name = str(feature.properties.get("name") or "").strip() or f"{kind_label} {feature.external_id}"
         height, height_source = height_and_source(feature.properties)
         listed = [{"role": role, "rings": [ring.tolist() for ring in rings]} for role, rings in surfaces] \
             if surfaces else None
@@ -687,13 +752,15 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
     geometries = list(shapely.from_wkb(prepared["geometries"])) if "geometries" in prepared else \
         [shape(json.loads(row[3])) for row in rows]
     duplicates, replaced, kept = 0, [], 0
-    columns = "b.id, b.external_id, b.footprint, b.active_version"
+    columns = "b.id, b.external_id, b.footprint, b.active_version, b.properties"
     if rows:
         bounds = (min(row[8] for row in rows), min(row[9] for row in rows),
                   max(row[10] for row in rows), max(row[11] for row in rows))
         if osm:
             # Measured or user-supplied buildings take precedence over OpenStreetMap footprints.
-            others = project.buildings_near(bounds, 1.0, "s.provider != 'OpenStreetMap'", columns=columns)
+            # A bridge does not stand for the buildings below it.
+            others = [row for row in project.buildings_near(bounds, 1.0, "s.provider != 'OpenStreetMap'", columns=columns)
+                      if not structure_of(row["properties"])]
             overlap = overlapping(geometries, footprints_of(others))
             duplicates = len(overlap)
             rows = [row for index, row in enumerate(rows) if index not in overlap]
@@ -714,7 +781,8 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
             geometries = [geometry for geometry, row in zip(geometries, rows) if row]
             rows = [row for row in rows if row]
             existing = project.buildings_near(bounds, 1.0, "s.provider = 'OpenStreetMap'", columns=columns)
-            matches = overlapping(footprints_of(existing), geometries)
+            matches = overlapping(footprints_of(existing), [geometry for geometry, row in zip(geometries, rows)
+                                                            if not structure_of(row[4])])
             for index in sorted(matches):
                 row = existing[index]
                 # Generated OSM buildings keep their assets; only untouched footprints are replaced.
@@ -749,6 +817,9 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
                 logging.warning("Preview of %s was not saved: %s", filename, error)
         project.touch(connection)
     message = f"Imported {len(rows)} buildings from {provider}. Skipped {skipped}."
+    structures = sum(bool(structure_of(row[4])) for row in rows)
+    if structures:
+        message += f" Includes {structures} bridge{'s' if structures != 1 else ''} or other large structure{'s' if structures != 1 else ''}."
     if duplicates:
         message += f" {duplicates} already present from other sources."
     if replaced:

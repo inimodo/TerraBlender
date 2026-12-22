@@ -8,11 +8,12 @@ alignment refines it, and refined poses are labelled as estimates from image edg
 
 from __future__ import annotations
 
+import json
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
-from PIL import Image, ImageFilter
+from PIL import Image, ImageFilter, ImageOps
 from shapely.geometry import Point
 from shapely.geometry.polygon import orient
 
@@ -365,6 +366,95 @@ def vertical_tilt(image: Image.Image, camera: Camera, max_size=1600):
     return pitch, roll, report
 
 
+PANORAMA_TILT_DEG = 35.0        # helmet cameras lean this far at most
+PANORAMA_VIEWS = [(yaw, pitch) for pitch in (12, -12) for yaw in range(0, 360, 45)]
+
+
+def panorama_tilt(image: Image.Image, view_px: int = 640):
+    """Pitch and roll of a 360° photograph from the vertical lines of buildings and poles.
+
+    Straight edges stay straight in perspective cut-outs. The plane through the camera and a vertical edge
+    contains the vertical, so the vertical is the direction that lies in most of these planes.
+    Returns (pitch, roll, report) in radians, or None when too few consistent lines exist.
+    """
+    import cv2
+
+    pixels = np.asarray(image.convert("L").resize((min(image.width, 4096), min(image.width, 4096) // 2)), dtype=np.uint8)
+    rows, columns = pixels.shape
+    focal = view_px / 2 / math.tan(math.radians(33))
+    across, down = np.meshgrid(np.arange(view_px) - view_px / 2 + 0.5, np.arange(view_px) - view_px / 2 + 0.5)
+    rays = np.stack([across / focal, -down / focal, np.ones_like(across)], axis=-1)       # x right, y up, z forward
+    normals, weights = [], []
+    detector = cv2.createLineSegmentDetector()
+    for yaw, pitch in PANORAMA_VIEWS:
+        sy, cy, sp, cp = (f(math.radians(v)) for v in (yaw, pitch) for f in (math.sin, math.cos))
+        turn = np.array([[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]]) @ np.array([[1, 0, 0], [0, cp, sp], [0, -sp, cp]])
+        x, y, z = np.moveaxis(rays @ turn.T, -1, 0)
+        view = cv2.remap(pixels, ((np.arctan2(x, z) / (2 * math.pi) + 0.5) * columns - 0.5).astype(np.float32),
+                         ((0.5 - np.arctan2(y, np.hypot(x, z)) / math.pi) * rows - 0.5).astype(np.float32),
+                         cv2.INTER_LINEAR, borderMode=cv2.BORDER_WRAP)
+        segments = detector.detect(view)[0]
+        if segments is None:
+            continue
+        segments = segments.reshape(-1, 4) - view_px / 2
+        length = np.hypot(segments[:, 2] - segments[:, 0], segments[:, 3] - segments[:, 1])
+        segments, length = segments[length > 0.07 * view_px], length[length > 0.07 * view_px]
+        if not len(segments):
+            continue
+        ends = [np.column_stack([segments[:, i] / focal, -segments[:, i + 1] / focal, np.ones(len(segments))]) for i in (0, 2)]
+        planes = np.cross(*ends)
+        normals.append(planes / np.linalg.norm(planes, axis=1, keepdims=True) @ turn.T)
+        weights.append(length)
+    if not normals:
+        return None
+    normals, weights = np.concatenate(normals), np.concatenate(weights)
+    upright = np.abs(normals[:, 1]) < math.sin(math.radians(PANORAMA_TILT_DEG))
+    normals, weights = normals[upright], weights[upright]
+    if len(normals) < 12:
+        return None
+    rng = np.random.default_rng(0)
+    first, second = rng.integers(0, len(normals), (2, 3000))
+    candidates = np.cross(normals[first], normals[second])
+    size = np.linalg.norm(candidates, axis=1)
+    candidates = candidates[size > 0.2] / size[size > 0.2, None]
+    candidates *= np.where(candidates[:, 1] < 0, -1, 1)[:, None]
+    candidates = candidates[candidates[:, 1] > math.cos(math.radians(PANORAMA_TILT_DEG))]
+    if not len(candidates):
+        return None
+    limit = math.sin(math.radians(1.5))
+    support = (np.abs(candidates @ normals.T) < limit) @ weights
+    direction = candidates[support.argmax()]
+    for _ in range(3):
+        inliers = np.abs(normals @ direction) < limit
+        if inliers.sum() < 10:
+            return None
+        direction = np.linalg.svd(normals[inliers] * weights[inliers, None], full_matrices=False)[2][-1]
+        direction = -direction if direction[1] < 0 else direction
+    # Lines all around are needed: from one side only, a lean along the view cannot be seen.
+    spread = np.linalg.svd(normals[inliers] * np.sqrt(weights[inliers, None]), compute_uv=False)
+    share = weights[inliers].sum() / weights.sum()
+    if share < 0.2 or spread[1] < 0.15 * spread[0]:
+        return None
+    pitch, roll = math.asin(np.clip(direction[2], -1, 1)), math.atan2(direction[0], direction[1])
+    return pitch, roll, {"method": "Vertical image lines all around the panorama", "lines": int(inliers.sum()),
+                         "pitch_deg": round(math.degrees(pitch), 2), "roll_deg": round(math.degrees(roll), 2)}
+
+
+def measured_tilt(path, camera: Camera, cache):
+    """(pitch, roll) of a photograph in radians, kept in the cache directory; None when it cannot be measured."""
+    name = cache / f"{path.stem}-{camera.projection}-{camera.width}x{camera.height}-1.json"
+    try:
+        return json.loads(name.read_text(encoding="utf-8"))["tilt"]
+    except (OSError, ValueError, KeyError):
+        pass
+    with Image.open(path) as image:
+        image = ImageOps.exif_transpose(image)
+        result = vertical_tilt(image, camera) if camera.projection == "perspective" else panorama_tilt(image)
+    cache.mkdir(parents=True, exist_ok=True)
+    name.write_text(json.dumps({"tilt": result and result[:2], "report": result and result[2]}), encoding="utf-8")
+    return result and result[:2]
+
+
 def vanishing_support(segments, point):
     """Angle between each segment and the direction from its midpoint to the vanishing point."""
     middle = (segments[:, :2] + segments[:, 2:]) / 2
@@ -454,7 +544,7 @@ def refine_pose(camera: Camera, image: Image.Image, outlines, obstacles: Obstacl
     """Search heading, pitch and camera height for the pose whose projected building outlines best match
     image edges. Returns (camera, report). The reported pose is kept when no clear optimum exists."""
     reported = camera
-    tilt = vertical_tilt(image, camera) if camera.projection == "perspective" else None
+    tilt = vertical_tilt(image, camera) if camera.projection == "perspective" else panorama_tilt(image)
     if tilt:
         camera = Camera(**{**camera.__dict__, "pitch": tilt[0], "roll": tilt[1]})
     edges, scale = edge_image(image)

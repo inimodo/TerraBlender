@@ -13,6 +13,7 @@ from shapely.geometry import shape
 
 from .geometry import extrusion, facade_panels, measured_surfaces
 from .heights import building_shift, shifted
+from .providers import structure_of
 from .openings import (AI_METHOD, AI_THRESHOLD, OPENING_DEFAULTS, SCALE_SKIPPED, apply_openings, detect_openings,
                        opening_settings, openings_from_candidates, report as opening_report,
                        summary as opening_summary, wall_color, weld)
@@ -84,6 +85,29 @@ class Blender:
             raise RuntimeError(f"Blender {operation} failed with exit code {code}. {error}".strip())
 
 
+STALE_GROUND_M = 1.5
+
+
+def off_ground(project: Project, grid) -> dict | None:
+    """Generated buildings that no longer stand on the elevation data, for example because it was added later."""
+    if not grid:
+        return None
+    ids, largest = [], 0.0
+    for row in project.buildings("WHERE b.active_version IS NOT NULL",
+                                 columns="b.id, b.footprint, b.surfaces IS NOT NULL AS has_surfaces"):
+        settings = json.loads(row["asset_settings"]) if row["asset_settings"] else {}
+        if "base_z" not in settings:
+            continue
+        if row["has_surfaces"] and "Ground placed on the terrain" not in settings.get("elevation_source", ""):
+            continue        # measured surfaces keep their own heights
+        point = shape(json.loads(row["footprint"])).representative_point()
+        ground = elevation_at(point.x, point.y, grid)
+        if ground is not None and abs(ground - settings["base_z"]) > STALE_GROUND_M:
+            ids.append(row["id"])
+            largest = max(largest, abs(ground - settings["base_z"]))
+    return {"ids": ids, "largest": largest} if ids else None
+
+
 def generation_options(project: Project, building: dict, stage: str, changes: dict) -> dict:
     if stage not in {"all", "geometry", "materials", "details", "photos"}:
         raise ValueError("Choose a supported generation stage.")
@@ -129,6 +153,8 @@ def generation_options(project: Project, building: dict, stage: str, changes: di
     options.update(photo_settings(options))
     options.update(opening_settings(options))
     options.update(balcony_settings(options))
+    if structure_of(building["properties"]):
+        options.update(openings="none", balconies="none", facade_details=False)     # Bridges have no windows.
     for field in ("wall_color", "roof_color"):
         if not re.fullmatch(r"#[\da-fA-F]{6}", options[field]):
             raise ValueError("Wall and roof colors must use the #RRGGBB format.")

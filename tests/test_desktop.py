@@ -177,8 +177,8 @@ def test_height_mismatch_banner_and_alignment(tmp_path, monkeypatch):
     wait_for(lambda: window.scene is not None and window.listed_count() == 3)
     assert window.notice.isVisible()
     assert "166.0 m below" in window.notice_text.text()
-    assert window.terrain_badge.text().startswith("Terrain 1.0")
-    assert "K vertices" in window.terrain_badge.text()
+    assert window.terrain_badge.text().startswith("Elevation 1.0")
+    assert "K samples" in window.terrain_badge.text()
     submitted = []
     monkeypatch.setattr(window, "enqueue", lambda kind, payload, ids=None: submitted.append((kind, payload)))
 
@@ -325,10 +325,11 @@ def test_multi_file_building_import_area_outline_and_automatic_osm(tmp_path, mon
     assert {payload["vertical"]["mode"] for _, payload in submitted[:2]} == {"terrain"}
     assert "vertical" not in submitted[2][1]
 
-    # Saving the project area downloads OpenStreetMap buildings for it.
+    # Saving the project area downloads OpenStreetMap buildings and map data for it.
     submitted.clear()
     window.choose_area()
-    assert submitted == [("fetch_osm", {"bounds": pytest.approx([16.37, 48.20, 16.38, 48.21])})]
+    assert [kind for kind, _ in submitted] == ["fetch_osm", "fetch_map"]
+    assert all(payload == {"bounds": pytest.approx([16.37, 48.20, 16.38, 48.21])} for _, payload in submitted)
     assert project.settings()["region"] == pytest.approx([16.37, 48.20, 16.38, 48.21])
 
     # The source view draws the saved area once a CRS exists.

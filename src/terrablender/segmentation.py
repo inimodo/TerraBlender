@@ -111,6 +111,15 @@ def suppress(candidates: list[Candidate], iou: float) -> list[Candidate]:
     return kept
 
 
+def suppress_boxes(found: list[dict], iou: float) -> list[dict]:
+    """The strongest of overlapping {box, score, …} records."""
+    kept = []
+    for item in sorted(found, key=lambda item: -item["score"]):
+        if all(box_iou(item["box"], other["box"]) < iou for other in kept):
+            kept.append(item)
+    return kept
+
+
 def group_free(kept: list[Candidate]) -> list[Candidate]:
     def centre(item):
         return (item.box[0] + item.box[2]) / 2, (item.box[1] + item.box[3]) / 2
@@ -121,6 +130,21 @@ def group_free(kept: list[Candidate]) -> list[Candidate]:
     # A box around a group of windows (a whole bay or shop front) is not an opening itself.
     return [item for item in kept
             if sum(inside(centre(other), item.box) for other in kept if other is not item) < 2]
+
+
+def load_model(processor_class, model_class, model_id, cache_dir, device, progress):
+    """Processor and model from the project's cache; downloaded once when missing."""
+    try:
+        processor = processor_class.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
+        model = model_class.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
+    except OSError:
+        progress(f"Downloading {model_id} into the project cache (first use)")
+        try:
+            processor = processor_class.from_pretrained(model_id, cache_dir=cache_dir)
+            model = model_class.from_pretrained(model_id, cache_dir=cache_dir)
+        except OSError as error:
+            raise Unavailable(f"Could not download {model_id}: {error}") from error
+    return processor, model.to(device).eval()
 
 
 class Segmenter:
@@ -146,17 +170,7 @@ class Segmenter:
             self.refiner_processor, self.refiner = self.load(Sam2Processor, Sam2Model, REFINER["id"], progress)
 
     def load(self, processor_class, model_class, model_id, progress):
-        try:
-            processor = processor_class.from_pretrained(model_id, cache_dir=self.cache_dir, local_files_only=True)
-            model = model_class.from_pretrained(model_id, cache_dir=self.cache_dir, local_files_only=True)
-        except OSError:
-            progress(f"Downloading {model_id} into the project cache (first use)")
-            try:
-                processor = processor_class.from_pretrained(model_id, cache_dir=self.cache_dir)
-                model = model_class.from_pretrained(model_id, cache_dir=self.cache_dir)
-            except OSError as error:
-                raise Unavailable(f"Could not download {model_id}: {error}") from error
-        return processor, model.to(self.device).eval()
+        return load_model(processor_class, model_class, model_id, self.cache_dir, self.device, progress)
 
     def autocast(self):
         if self.device.startswith("cuda"):

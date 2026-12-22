@@ -34,6 +34,17 @@ terrablender
 
 To reopen a specific project, run `terrablender /path/to/project`.
 
+## How it works
+
+TerraBlender turns collected data into a 3D city for a game. The **source** view shows the raw input: elevation, orthophoto, building shapes, OpenStreetMap map data and street photo positions. The **output** view shows only what was generated. The buttons in the toolbar follow the order of the work:
+
+1. **Terrain** creates the ground and sets the game scale (1:X).
+2. **Buildings** generates houses, bridges and other large structures.
+3. **Assets** holds your library of small objects, such as cars, lamps, trees and trash cans.
+4. **Placement** puts those assets where the data shows them.
+
+You never export by hand: `output/city.blend` is updated in the background after every change. The dot above the output view shows whether it is up to date, and each step appears in the **Jobs** panel.
+
 ## Build a scene
 
 1. Select **New project** and choose an empty folder, or open a project from the start page's recent list or **File → Open recent**.
@@ -47,11 +58,11 @@ To reopen a specific project, run `terrablender /path/to/project`.
    TerraBlender records the choice with the source and the applied shift with every generated building. When measured buildings sit far above or below the terrain, a banner explains the mismatch. **Align heights…** in the banner, or **Data → Align building heights**, re-imports the retained file with another reference. Building IDs stay the same.
 4. Select **Choose area** to set the project area on a top-down map of the project: terrain and orthophoto textures, building footprints, raster outlines and street photo positions. Drag to draw the area; drag its edges, corners or inside to adjust it; right-drag pans and the wheel zooms. The size and area are shown as you draw. Choose an OpenStreetMap or basemap.at street map as background, or **Project data only** to work offline; tiles are cached in the project. Projects that already hold buildings do not download OpenStreetMap buildings by default, and areas larger than 2,500 km² are saved without them. The source view draws the saved area as a dashed yellow outline on the terrain; hide it with **Layers → Project area**.
 
-   With **Download OpenStreetMap buildings when saving the area** checked (the default for projects without buildings), saving the area downloads its buildings through Overpass. Areas up to 2,500 km² are fetched in cells of about 2 × 2 km, one request at a time. Areas larger than about 10 × 10 km are downloaded and imported in parts of that size, so buildings appear part by part and memory use stays bounded; a retried job skips parts that are already imported. A 700 km² area takes roughly 200 requests and 10–20 minutes. Busy servers are retried, and each cell is cached, so a repeated or interrupted download only fetches the missing cells. Buildings imported from CityGML or GeoJSON take precedence: OpenStreetMap footprints that overlap them by at least half are skipped. A later CityGML or GeoJSON import replaces the overlapping OpenStreetMap footprints that have not been generated yet.
+   With **Download OpenStreetMap buildings and map data when saving the area** checked (the default for projects without buildings), saving the area downloads its buildings, roads, green areas, trees and street furniture through Overpass. Areas up to 2,500 km² are fetched in cells of about 2 × 2 km, one request at a time. Areas larger than about 10 × 10 km are downloaded and imported in parts of that size, so buildings appear part by part and memory use stays bounded; a retried job skips parts that are already imported. A 700 km² area takes roughly 200 requests and 10–20 minutes. Busy servers are retried, and each cell is cached, so a repeated or interrupted download only fetches the missing cells. Buildings imported from CityGML or GeoJSON take precedence: OpenStreetMap footprints that overlap them by at least half are skipped. A later CityGML or GeoJSON import replaces the overlapping OpenStreetMap footprints that have not been generated yet.
 5. Select **Import → Elevation GeoTIFF** or **Orthophoto GeoTIFF**. You can select several files. Confirm the north, south, east and west bounds for each file in WGS 84 decimal degrees. Keep the prefilled values to preserve the embedded projection. Edited bounds place the image as a north-up geographic rectangle. TerraBlender retains the original, saves the bounds beside the project TIFF and geotags a separate copy for manual placement. New rasters expand the terrain and map coverage. Rasters that overlap or touch are sampled on one shared grid, so the terrain is one seamless surface without visible seams or overlap strips. The newest valid samples take priority in overlaps. Buildings keep their existing base elevations until you regenerate them.
 6. Select buildings in the source view or in the **Buildings** panel. Ctrl-click adds or removes individual buildings. Search by name, street or ID and filter by status. Choose **Generate**, then pick the stage, height handling, wall and roof materials and façade details from dropdowns. The **Jobs** panel shows progress, failures and the assigned device.
    The **Project Files** tab next to **Buildings** lists everything in the project as a tree: imported and downloaded building files (by CityGML, GeoJSON or OpenStreetMap, with building counts, CRS and licence), elevation and orthophoto GeoTIFFs, street imagery catalogues and photographs, generated terrain, building versions and the Blender scene, caches and logs, each with its size. Filter by name, double-click to open the file's folder, or double-click a generated building to select it. Right-click for **Open file**, **Show in folder** and **Copy path**.
-7. Open `output/city.blend` in Blender or use **Export** to save the scene or the selected building's GLB. The scene keeps separate editable building collections and stores the CRS, origin and source attribution. **Generate → Regenerate** rebuilds geometry, materials or inferred façade details for individual buildings.
+7. Open the automatically updated `output/city.blend` with **Export → Open city.blend in Blender**, or use **Export** to save a copy of the scene or the selected building's GLB. The scene keeps separate editable building collections and stores the CRS, origin and source attribution. **Generate → Regenerate** rebuilds geometry, materials or inferred façade details for individual buildings.
 
 ### Terrain detail
 
@@ -64,11 +75,61 @@ Elevation is sampled at the source resolution up to the limit chosen in **Projec
 | High (default) | 2,048 | 8,192 |
 | Full source resolution | 4,096 | 16,384 |
 
-The limit applies to each source raster's extent. Overlapping or adjacent rasters share the finest resulting spacing and are split into blocks of at most that many samples, whose edges match exactly. A 1 m elevation model covering up to 2 km per side keeps its 1 m spacing at the default level. Changing the detail rebuilds the terrain from the retained rasters (**Data → Rebuild terrain**). The status bar shows the finest sample spacing and vertex count. Blender receives the same grid as the preview, with smooth shading and the orthophoto as its texture. Missing samples remain gaps.
+The limit applies to each source raster's extent. Overlapping or adjacent rasters share the finest resulting spacing and are split into blocks of at most that many samples, whose edges match exactly. A 1 m elevation model covering up to 2 km per side keeps its 1 m spacing at the default level. Changing the detail rebuilds the terrain from the retained rasters (**Data → Resample elevation data**). The status bar shows the finest sample spacing and sample count. These samples are the input of the terrain tool; missing samples remain gaps in the source view.
+
+### Terrain tool and game scale
+
+Open **Terrain** (Ctrl+1), choose the settings and select **Generate terrain**. The tool resamples the elevation to an even grid and splits it into equal chunks that a game can load one by one.
+
+| Setting | Effect |
+|---|---|
+| Area | The project area, or all elevation data |
+| Point spacing | Distance between vertices; the panel shows the resulting vertex count |
+| Smoothing | Removes noise of the elevation model |
+| Chunk size | Side length of one terrain piece |
+| Under buildings | Closes gaps under walls, levels the ground, or leaves it as it is |
+| Level roads | Makes roads flat across their width (needs OpenStreetMap map data) |
+| Texture, per chunk | Orthophoto, colours painted from the map data, or a plain material |
+
+Gaps in the elevation data are interpolated, and the report states their share. The terrain folder also holds `heightmap.png` (16 bit) and `heightmap.json` for engines that build terrain from a heightmap. The panel says when newer data or settings are waiting.
+
+**Game scale** sets how many real metres become one metre in the game. At 1:2, a 100 m street is 50 m long in `city.blend`. The scale applies to terrain, buildings and assets together, and you can change it at any time. The views keep showing real metres, and the output view shows the scale beside its grid size. The copied GLB files of single buildings stay at 1:1.
+
+### Asset library
+
+Open **Assets** (Ctrl+3). **Add starter set** creates 23 simple objects. **New asset** offers three ways to make your own:
+
+- **From a template:** 20 shapes, such as cars, lamps, trees, benches and signs, with adjustable sizes and colours and a live preview.
+- **From a 3D file:** GLB, glTF, FBX, OBJ, STL, PLY or BLEND.
+- **With AI from words or a photo:** [Shap-E](https://huggingface.co/openai/shap-e) (MIT licence) runs on your computer. Its shapes are coarse, so use it for small objects and drafts. The first use downloads about 1.8 GB for words and 2.1 GB for photos. Models from other generators can be added as 3D files.
+
+**Blender** opens the selected asset for editing. Each time you save there, the library and all placed copies are updated. Every asset has a kind, which decides where placement plans use it. Assets are stored in `assets/library`; earlier versions are kept.
+
+### Asset placement
+
+Open **Placement** (Ctrl+4) and select **Compile plan**. The plan lists where objects stand, from three kinds of evidence:
+
+- **OpenStreetMap:** mapped trees, lamps, benches, trash cans, traffic lights and more.
+- **Street photos · AI:** Grounding DINO recognises objects in the street photos; sight lines from several photos locate them on the ground.
+- **Orthophoto · AI:** recognises cars and trees from above.
+
+Optional **estimates** fill gaps: parked cars on car parks and along streets, lamps along lit streets, and trees in mapped forests. They are not observations and are counted and marked separately.
+
+A project can hold several plans; choose the one to use at the top. In the table, choose which kinds to place and with which asset: a mix of all assets of that kind, one asset, or none. New or changed assets and choices appear in the output without compiling the plan again. **Update plan** adds newly collected data and keeps the identity of known objects, so your edits stay.
+
+Click a placed object in the output view to replace, turn or remove it. Removed objects stay removed when the plan is updated, and **Restore** brings them back.
+
+Copies share their mesh in `city.blend`, so thousands of objects stay small. They are linked duplicates in the collection **Placed assets**, one group per asset.
+
+### The Blender scene
+
+Only parts that changed are exchanged in `output/city.blend`: single buildings, the terrain or the placed assets. Collections you add to the file yourself stay in place. Changes you make to generated objects there are replaced when that object is generated again. If Blender or another program locks the file, the update fails with a message and the previous file stays; use **Retry** in the **Jobs** panel. **Generate → Rebuild Blender scene** writes the file from scratch.
+
+When elevation data arrives after buildings were generated, a banner lists the buildings that no longer stand on the ground and offers to generate them again.
 
 ### Navigate the 3D views
 
-Use the middle mouse button to pan and the wheel to zoom in either 3D view. Right-click enters mouse-look. Move with W/A/S/D, change elevation with Q/E, hold Shift to move faster and press Esc to release the mouse. **Frame** (Home) frames the project from above. Each view's **Layers** menu hides terrain or buildings, which helps when you inspect buildings inside the ground. **View → Link cameras** moves both views together.
+Use the middle mouse button to pan and the wheel to zoom in either 3D view. Right-click enters mouse-look. Move with W/A/S/D, change elevation with Q/E, set the flying speed with the mouse wheel, hold Shift to move faster and press Esc to release the mouse. The view shows the current speed; it is kept for both views and the next session. **Frame** (Home) frames the project from above. Each view's **Layers** menu hides single layers. The source view offers elevation, orthophoto (off shows the plain relief), building shapes, roads, areas and objects from OpenStreetMap, street photos and the project area. The output view offers terrain, terrain textures, buildings and placed assets. **View → Link cameras** moves both views together.
 
 Terrain uses smooth normals, hillshading from the north-west and the orthophoto as a mipmapped texture. Without an orthophoto, terrain uses hypsometric colouring. Views use 4× multisampling when the graphics driver supports it.
 
@@ -79,6 +140,7 @@ Terrain uses smooth normals, hillshading from the north-west and the orthophoto 
 | Data | Provider | Licence | Limits |
 | --- | --- | --- | --- |
 | Buildings | OpenStreetMap through Overpass (`overpass-api.de` and its `lz4` and `z` servers, with `overpass.kumi.systems` and `maps.mail.ru` as fallbacks; busy servers are waited for up to about 8 minutes per cell) | ODbL | 2,500 km², in 2 km cells and 10 km parts |
+| Map data: roads, railways, water, green areas, trees, street furniture | OpenStreetMap through Overpass, as above | ODbL | as above |
 | Elevation | [Mapzen Terrain Tiles](https://registry.opendata.aws/terrain-tiles/), zoom 12 (`elevation-tiles-prod.s3.amazonaws.com`) | Attribution per source | 16 tiles |
 | Orthophoto | [basemap.at](https://basemap.at) Orthofoto, Austria, about 0.3 m (`mapsneu.wien.gv.at`) | CC BY 4.0 | 1,024 tiles, terrain-detail texture limit |
 | Orthophoto | [Sentinel-2 cloudless 2016](https://s2maps.eu) by EOX, worldwide, 10 m (`tiles.maps.eox.at`) | CC BY 4.0 | as above |
@@ -170,7 +232,7 @@ Both then apply the same rules: plausible metric window and door sizes, a minimu
 pip install "terrablender[ai]"
 ```
 
-For NVIDIA GPUs, first install PyTorch with CUDA as shown on [pytorch.org](https://pytorch.org/get-started/locally/). On Windows, run `scripts\install_ai.bat` after the first start instead: it installs PyTorch with CUDA (or the CPU build without an NVIDIA driver) and the AI packages into TerraBlender's environment. The first AI generation downloads about 1.1 GB of model weights into the project's `cache/models` folder; later generations reuse them, also offline. On the CPU, a façade takes about 10 seconds. A CUDA GPU runs the models in half precision and should be many times faster, but this has not been measured on GPU hardware yet. Each GPU loads the models once and serves one façade at a time. If the packages or models are missing, generation uses image analysis instead and says so in the summary and the report.
+For NVIDIA GPUs, first install PyTorch with CUDA as shown on [pytorch.org](https://pytorch.org/get-started/locally/). On Windows, run `scripts\install_ai.bat` after the first start instead: it installs PyTorch with CUDA (or the CPU build without an NVIDIA driver) and the AI packages into TerraBlender's environment. The same packages run the asset placement and Shap-E. The first AI generation downloads about 1.1 GB of model weights into the project's `cache/models` folder; later generations reuse them, also offline. On the CPU, a façade takes about 10 seconds. A CUDA GPU runs the models in half precision and should be many times faster, but this has not been measured on GPU hardware yet. Each GPU loads the models once and serves one façade at a time. If the packages or models are missing, generation uses image analysis instead and says so in the summary and the report.
 
 Openings are **estimates, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast. For AI segmentation it also names the models, their licences, the device, the number of proposals and why proposals were rejected. The Blender object carries the summary in its `terrablender_openings` property, and the building's properties show the models and device. When openings are cut, procedural façade details are skipped for that building.
 
@@ -204,9 +266,9 @@ Measured on a 4-core machine without a GPU:
 
 ## Scope and data quality
 
-Footprint generation currently produces flat-roof extrusions. Source heights, estimates from tagged levels, user-authorized fallback heights and procedural façade details carry distinct provenance. CityGML imports use the supplied surfaces where available. Terrain with missing samples retains gaps. The application preserves previously published assets if a job fails and keeps original downloads and imports under `data/`.
+Footprint generation currently produces flat-roof extrusions. Source heights, estimates from tagged levels, user-authorized fallback heights and procedural façade details carry distinct provenance. CityGML imports use the supplied surfaces where available and include bridges, tunnels and other constructions. Terrain with missing samples retains gaps. The application preserves previously published assets if a job fails and keeps original downloads and imports under `data/`.
 
-GIS imports, building generation, photographic texturing and Blender jobs run on the CPU. AI reconstruction, production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
+GIS imports, building generation, photographic texturing and Blender jobs run on the CPU; the AI models run on the GPU or CPU. Production mesh LODs, live CUDA scheduling and Unity validation remain on the project plan.
 
 ## Validate
 

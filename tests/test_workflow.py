@@ -154,13 +154,14 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
     project.enqueue("import_raster", {"path": str(photo), "kind": "orthoimage"})
     first, second, _ = project.buildings()
     jobs = project.enqueue("generate", {"options": {"facade_details": True}}, [first["id"], second["id"]])
+    project.enqueue("generate_terrain", {"options": {"spacing": 2.0, "smoothing": "none", "buildings": "none", "chunk": 512}})
     assert Worker(project).run_pending()
     assert all(row["state"] == "succeeded" for row in project.jobs()), [row["error"] for row in project.jobs()]
     first, second, _ = Project.open(project.path).buildings()
     assert first["active_version"] == jobs[0]
     from terrablender.viewport import SceneLoader
     snapshot = SceneLoader().read(Project.open(project.path))
-    # The two DEMs touch, so they form one seamless terrain surface on a shared sample lattice.
+    # The two DEMs touch, so they form one seamless terrain surface.
     [terrain_mesh] = [mesh for mesh in snapshot.output if mesh.building_id is None]
     heights = set(np.round(terrain_mesh.vertices[:, 2] + project.settings()["origin"][2], 1))
     assert {230.0, 285.0} <= heights and terrain_mesh.texture is not None
@@ -186,8 +187,8 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
         'import bpy; s=bpy.context.scene; '
         'assert s["terrablender_crs"] == "EPSG:32632"; '
         'assert len([c for c in s.collection.children if c.get("terrablender_id")]) == 2; '
-        'assert "Terrain" in s.objects and "Terrain 2" not in s.objects;  '
-        'assert any(i.packed_file for i in bpy.data.images if i.name == "orthophoto.png"); '
+        'assert len([c for c in s.collection.children if c.get("terrablender_part") == "terrain"]) == 1; '
+        'assert any(i.packed_file for i in bpy.data.images); '
         'assert sum(o.get("terrablender_part") == "details" for o in s.objects) == 2'
     )
     result = subprocess.run(["blender", "--background", "--threads", "2", str(scene_path),
@@ -199,7 +200,7 @@ def test_blender_scene_terrain_and_independent_regeneration(project_with_buildin
     monkeypatch.setenv("TERRABLENDER_BLENDER", str(tmp_path / "missing-blender"))
     project.enqueue("generate", {"stage": "geometry"}, [first["id"]])
     Worker(project).run_pending()
-    assert project.jobs()[0]["state"] == "failed"
+    assert next(job for job in project.jobs() if job["kind"] == "generate")["state"] == "failed"
     assert file_digest(scene_path) == scene_hash
     assert project.buildings()[0]["active_version"] == material_job
 

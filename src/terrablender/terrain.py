@@ -395,8 +395,12 @@ def elevation_at(x: float, y: float, grid: dict | None) -> float | None:
         return None
     samples = grid["array"]
     height, width = samples.shape
-    col = min(width - 1.0, max(0.0, (x - west) / (east - west) * width - 0.5))
-    row = min(height - 1.0, max(0.0, (north - y) / (north - south) * height - 0.5))
+    if grid.get("sampling") == "vertex":
+        # Generated terrain stores one height per mesh vertex, with vertices on the tile edges.
+        col, row = (x - west) / (east - west) * (width - 1), (north - y) / (north - south) * (height - 1)
+    else:
+        col = min(width - 1.0, max(0.0, (x - west) / (east - west) * width - 0.5))
+        row = min(height - 1.0, max(0.0, (north - y) / (north - south) * height - 0.5))
     c0, r0 = int(col), int(row)
     c1, r1 = min(c0 + 1, width - 1), min(r0 + 1, height - 1)
     fc, fr = col - c0, row - r0
@@ -411,3 +415,44 @@ def elevation_at(x: float, y: float, grid: dict | None) -> float | None:
 def elevations_at(points, grid: dict | None) -> list[float]:
     values = [elevation_at(x, y, grid) for x, y in points]
     return [value for value in values if value is not None]
+
+
+def heights_at(xs, ys, grid: dict | None) -> np.ndarray:
+    """elevation_at() for arrays of project-local coordinates: NaN outside measured samples."""
+    xs, ys = np.broadcast_arrays(np.asarray(xs, dtype=np.float64), np.asarray(ys, dtype=np.float64))
+    shape = xs.shape
+    xs, ys = xs.ravel(), ys.ravel()
+    result = np.full(len(xs), np.nan)
+    for tile in (grid or {}).get("tiles", []):
+        if not tile["has_elevation"]:
+            continue
+        west, south, east, north = tile["bounds"]
+        chosen = np.flatnonzero(np.isnan(result) & (xs >= west) & (xs <= east) & (ys >= south) & (ys <= north))
+        if not len(chosen):
+            continue
+        samples = tile["array"]
+        height, width = samples.shape
+        u, v = (xs[chosen] - west) / (east - west), (north - ys[chosen]) / (north - south)
+        if tile.get("sampling") == "vertex":
+            col, row = u * (width - 1), v * (height - 1)
+        else:
+            col, row = np.clip(u * width - 0.5, 0, width - 1), np.clip(v * height - 0.5, 0, height - 1)
+        c0, r0 = col.astype(np.intp), row.astype(np.intp)
+        c1, r1 = np.minimum(c0 + 1, width - 1), np.minimum(r0 + 1, height - 1)
+        fc, fr = col - c0, row - r0
+        total, weights = np.zeros(len(chosen)), np.zeros(len(chosen))
+        for r, c, weight in ((r0, c0, (1 - fc) * (1 - fr)), (r0, c1, fc * (1 - fr)),
+                             (r1, c0, (1 - fc) * fr), (r1, c1, fc * fr)):
+            values = samples[r, c].astype(np.float64)
+            good = np.isfinite(values)
+            total[good] += values[good] * weight[good]
+            weights[good] += weight[good]
+        found = weights > 0
+        result[chosen[found]] = total[found] / weights[found]
+    return result.reshape(shape)
+
+
+def game_grid(project: Project) -> dict | None:
+    """The generated terrain, or None while the terrain tool has not produced one."""
+    terrain = project.state("game_terrain")
+    return read_grid(project.file(terrain["path"])) if terrain else None

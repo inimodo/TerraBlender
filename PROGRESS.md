@@ -443,4 +443,4 @@
 - **Model** (`ground_mesh.py`, `ground_layers.py`): kerbs with ramps, rails with sleepers, zebra crossings and lane lines as geometry in closed chunks; up to 8 material layers per chunk, combined by height with a tint from the orthophoto. Blender and the output view use the same rule.
 - **Interface:** surface settings and a material list with thumbnails, area shares and evidence in the Terrain panel (`material_list.py`): another variant, own words, paving pattern, own files. The orthophoto, map colours and plain surface remain available.
 - Changed as well: `map_data.py` (crossings, road areas, more ground tags; projects made before need one new map download to get crossings), `game_terrain.py`, `blender_worker.py`, `gl_view.py`, `viewport.py`, `terrain.py`, `terrain_panel.py`, `ui.py`, `jobs.py`, `models.py` (new), `segmentation.py`, `asset_ai.py`, `generation.py`, `placement_plan.py`, `pyproject.toml`, README, TASK.
-@@RESULTS@@
+<!-- results follow -->

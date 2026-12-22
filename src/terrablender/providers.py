@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import hashlib
 import json
+import logging
 import math
 import re
 import tempfile
@@ -18,6 +19,7 @@ import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from pyproj import CRS, Transformer
 from shapely import STRtree, normalize
 from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape
@@ -157,20 +159,35 @@ def local_name(tag: str) -> str:
     return tag.split("}")[-1]
 
 
-def gml_ring(ring: ET.Element) -> list[list[float]]:
-    for element in ring.iter():
-        if element.text and local_name(element.tag) == "posList":
-            dimension = int(element.get("srsDimension", ring.get("srsDimension", "3")))
-            coordinates = [float(value) for value in element.text.split()]
-            if dimension == 3 and len(coordinates) >= 9 and len(coordinates) % dimension == 0:
-                return [coordinates[i:i + 3] for i in range(0, len(coordinates), 3)]
-    positions = [list(map(float, child.text.split())) for child in ring.iter()
-                 if local_name(child.tag) == "pos" and child.text]
-    return positions if len(positions) >= 3 and all(len(point) == 3 for point in positions) else []
+def tags_named(tags: set[str], name: str) -> list[str]:
+    """The tags of a document with this local name, whatever their namespace."""
+    return [tag for tag in tags if tag == name or tag.endswith("}" + name)]
+
+
+def gml_ring(ring: ET.Element, poslist_tags=None, pos_tags=None) -> np.ndarray | None:
+    """The 3D coordinates of a GML ring (posList, or one pos per point); None when unusable."""
+    if poslist_tags is None:
+        tags = {element.tag for element in ring.iter()}
+        poslist_tags, pos_tags = tags_named(tags, "posList"), tags_named(tags, "pos")
+    for tag in poslist_tags:
+        for element in ring.iter(tag):
+            if element.text:
+                dimension = int(element.get("srsDimension", ring.get("srsDimension", "3")))
+                values = np.array(element.text.split(), dtype=np.float64)
+                if dimension == 3 and values.size >= 9 and values.size % 3 == 0:
+                    return values.reshape(-1, 3)
+    points = [element.text.split() for tag in pos_tags for element in ring.iter(tag) if element.text]
+    if len(points) >= 3 and all(len(point) == 3 for point in points):
+        return np.array(points, dtype=np.float64)
+    return None
 
 
 def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint], CRS, int]:
+    """Buildings of a CityGML file with their measured surfaces (rings as N×3 arrays, file coordinates).
+
+    The tag names are resolved once per document, so the walk uses the parser's C-level tag filters."""
     root = ET.parse(path).getroot()
+    tags = {element.tag for element in root.iter()}
     source_crs = source_crs or next((element.get("srsName") for element in root.iter()
                                       if element.get("srsName")), None)
     if not source_crs:
@@ -179,40 +196,48 @@ def citygml_features(path: Path, source_crs: str | None) -> tuple[list[Footprint
     # Leave real compound references (multiple components) intact.
     single = re.fullmatch(r"urn:ogc:def:crs,crs:EPSG::([0-9]+)", source_crs.strip(), re.I)
     crs = CRS.from_epsg(int(single[1])) if single else CRS.from_user_input(source_crs)
-    surface_names = {"RoofSurface": "roof", "WallSurface": "wall", "GroundSurface": "ground"}
+    roles = {tag: role for name, role in (("RoofSurface", "roof"), ("WallSurface", "wall"),
+                                          ("GroundSurface", "ground")) for tag in tags_named(tags, name)}
+    polygon_tags = tags_named(tags, "Polygon")
+    exterior, interior = set(tags_named(tags, "exterior")), set(tags_named(tags, "interior"))
+    poslist_tags, pos_tags = tags_named(tags, "posList"), tags_named(tags, "pos")
+    name_tags = set(tags_named(tags, "name"))
+    building_tags = set(tags_named(tags, "Building"))
     results = []
     skipped = 0
     for building in root.iter():
-        if local_name(building.tag) != "Building":
+        if building.tag not in building_tags:
             continue
         surfaces = []
         ground = []
         for surface in building.iter():
-            role = surface_names.get(local_name(surface.tag))
+            role = roles.get(surface.tag)
             if not role:
                 continue
-            for polygon in surface.iter():
-                if local_name(polygon.tag) != "Polygon":
-                    continue
-                rings = {}
-                for boundary in polygon:
-                    ring = next((node for node in boundary.iter()
-                                 if local_name(node.tag) == "LinearRing"), None)
-                    if ring is not None and (coordinates := gml_ring(ring)):
-                        rings.setdefault(local_name(boundary.tag), []).append(coordinates)
-                if not rings.get("exterior"):
-                    continue
-                exterior = rings["exterior"][0]
-                holes = rings.get("interior", [])
-                surfaces.append({"role": role, "rings": [exterior, *holes]})
-                if role == "ground":
-                    ground.append(polygonal(Polygon(exterior, holes)))
+            for polygon_tag in polygon_tags:
+                for polygon in surface.iter(polygon_tag):
+                    outer, holes = None, []
+                    for boundary in polygon:
+                        if boundary.tag not in exterior and boundary.tag not in interior:
+                            continue
+                        ring = gml_ring(boundary, poslist_tags, pos_tags)
+                        if ring is None:
+                            continue
+                        if boundary.tag in interior:
+                            holes.append(ring)
+                        elif outer is None:
+                            outer = ring
+                    if outer is None:
+                        continue
+                    surfaces.append({"role": role, "rings": [outer, *holes]})
+                    if role == "ground":
+                        ground.append(polygonal(Polygon(outer, holes)))
         footprint = polygonal(unary_union(ground))
         if footprint.is_empty:
             skipped += 1
             continue
         gid = next((value for key, value in building.attrib.items() if local_name(key) == "id"), None)
-        label = next((node.text for node in building if local_name(node.tag) == "name" and node.text), None)
+        label = next((node.text for node in building if node.tag in name_tags and node.text), None)
         external_id = gid or hashlib.sha256(normalize(footprint).wkb).hexdigest()[:20]
         results.append(Footprint(external_id, footprint, {"name": label, "geometry_source": "CityGML surfaces"}, surfaces))
     return results, crs, skipped
@@ -581,8 +606,9 @@ def prepare_import(project_path: str, source: str, source_crs: str | None, licen
         recorded = source.with_suffix(".endpoint")
         endpoint = recorded.read_text(encoding="utf-8").strip() if recorded.is_file() else OVERPASS_ENDPOINT
         metadata.update(attribution=OSM_ATTRIBUTION, endpoint=endpoint, region=region.values() if region else None)
-    rows = []
-    for feature in features:
+    surfaces_of = local_surfaces(features, projection, settings["origin"])
+    rows, previews = [], []
+    for feature, surfaces in zip(features, surfaces_of):
         local = local_geometry(feature.geometry, crs, settings, transformer=projection)
         if local.is_empty or local.area < 0.01:
             skipped += 1
@@ -590,22 +616,56 @@ def prepare_import(project_path: str, source: str, source_crs: str | None, licen
         building_id = uuid.uuid5(uuid.NAMESPACE_URL, f"terrablender:{namespace}/{feature.external_id}").hex
         name = feature.properties.get("name") or f"Building {feature.external_id}"
         height, height_source = height_and_source(feature.properties)
-        surfaces = None
-        if feature.surfaces:
-            surfaces = []
-            for surface in feature.surfaces:
-                rings = []
-                for ring in surface["rings"]:
-                    xs, ys = projection.transform(*list(zip(*ring))[:2], errcheck=True)
-                    zs = [point[2] for point in ring]
-                    rings.append([[round(x - origin_x, 4), round(y - origin_y, 4), round(z - origin_z, 4)]
-                                  for x, y, z in zip(xs, ys, zs)])
-                surfaces.append({"role": surface["role"], "rings": rings})
+        listed = [{"role": role, "rings": [ring.tolist() for ring in rings]} for role, rings in surfaces] \
+            if surfaces else None
         rows.append((building_id, feature.external_id, str(name), json.dumps(mapping(local)),
-                     json.dumps(feature.properties, ensure_ascii=False), json.dumps(surfaces) if surfaces else None,
+                     json.dumps(feature.properties, ensure_ascii=False), json.dumps(listed) if listed else None,
                      height, height_source, *local.bounds))
+        previews.append({"id": building_id, "footprint": local, "height": height,
+                         "surfaces": [{"role": role, "rings": rings} for role, rings in surfaces] if surfaces else None})
+    preview = None
+    try:
+        preview = import_preview(project, previews, metadata)
+    except Exception as error:  # The viewport builds the preview itself when this fails.
+        logging.warning("Preview of %s could not be prepared during import: %s", filename, error)
     return {"provider": provider, "retained": str(retained), "digest": digest, "metadata": metadata,
-            "filename": filename, "rows": rows, "skipped": skipped}
+            "filename": filename, "rows": rows, "skipped": skipped, "preview": preview}
+
+
+def local_surfaces(features: list[Footprint], projection: Transformer, origin) -> list[list | None]:
+    """Every feature's surfaces in project coordinates (rounded to 0.1 mm), reprojected in one call."""
+    rings = [ring for feature in features for surface in (feature.surfaces or []) for ring in surface["rings"]]
+    if not rings:
+        return [None] * len(features)
+    points = np.concatenate([np.asarray(ring, dtype=np.float64)[:, :3] for ring in rings])
+    xs, ys = projection.transform(points[:, 0], points[:, 1], errcheck=True)
+    local = np.round(np.column_stack([np.asarray(xs) - origin[0], np.asarray(ys) - origin[1],
+                                      points[:, 2] - origin[2]]), 4)
+    ends = np.cumsum([len(ring) for ring in rings])
+    pieces = iter(np.split(local, ends[:-1]))
+    result = []
+    for feature in features:
+        if not feature.surfaces:
+            result.append(None)
+            continue
+        result.append([(surface["role"], [next(pieces) for _ in surface["rings"]]) for surface in feature.surfaces])
+    return result
+
+
+def import_preview(project: Project, buildings: list[dict], metadata: dict) -> dict | None:
+    """Preview arrays of the imported buildings, built here in the import worker so the viewport does not
+    have to: the same arrays preview_cache.build_source would compute from the stored rows."""
+    from .heights import vertical_setting
+    from .preview_cache import grid_for, preview_arrays
+
+    terrain = project.state("terrain")
+    directory = str(project.file(terrain["path"])) if terrain else None
+    setting = vertical_setting({"vertical": metadata.get("vertical")})
+    for building in buildings:
+        building["vertical"] = setting
+    arrays = preview_arrays(buildings, grid_for(directory))
+    return {**arrays, "terrain": directory}
+
 
 
 def commit_import(project: Project, prepared: dict, osm: bool) -> str:
@@ -668,6 +728,13 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
         for building_id in replaced:
             connection.execute("DELETE FROM buildings WHERE id = ? AND active_version IS NULL AND NOT EXISTS "
                                "(SELECT 1 FROM jobs WHERE building_id = ?)", (building_id, building_id))
+        stored = connection.execute("SELECT metadata FROM sources WHERE id = ?", (source_id,)).fetchone()[0]
+        ids = [row[0] for row in connection.execute("SELECT id FROM buildings WHERE source_id = ?", (source_id,))]
+        if prepared.get("preview"):
+            try:
+                save_import_preview(project, prepared["preview"], source_id, stored, ids)
+            except Exception as error:  # The viewport builds the preview itself when this fails.
+                logging.warning("Preview of %s was not saved: %s", filename, error)
         project.touch(connection)
     message = f"Imported {len(rows)} buildings from {provider}. Skipped {skipped}."
     if duplicates:
@@ -677,6 +744,30 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
     if kept:
         message += f" {kept} overlapping OpenStreetMap buildings with generated assets were kept."
     return message
+
+
+def save_import_preview(project: Project, preview: dict, source_id: str, metadata: str, ids: list[str]) -> None:
+    """Save the preview built during the import under the key the viewport will look for, when it covers
+    exactly the source's buildings (duplicates left out, or earlier rows of the same source, change that)."""
+    from .preview_cache import cache_directory, save_preview, source_key
+
+    failed = {item.split(":")[0] for item in preview["failures"]}
+    if set(preview["ids"]) | failed != set(ids):
+        keep = set(ids)
+        if not keep <= set(preview["ids"]) | failed:
+            return
+        # Some previewed buildings were left out as duplicates: drop their triangles.
+        index = np.array([identity in keep for identity in preview["ids"]], dtype=bool)
+        if not len(index):
+            return
+        renumber = np.cumsum(index) - 1
+        chosen = index[preview["owners"]]
+        preview = {**preview, "ids": [identity for identity in preview["ids"] if identity in keep],
+                   "triangles": preview["triangles"][chosen],
+                   "owners": renumber[preview["owners"][chosen]].astype(np.uint32),
+                   "failures": [item for item in preview["failures"] if item.split(":")[0] in keep]}
+    key = source_key(source_id, metadata, ids, preview["terrain"])
+    save_preview(cache_directory(project) / f"{key}.npz", preview)
 
 
 def overlapping(geometries, rows, share=0.5) -> set[int]:

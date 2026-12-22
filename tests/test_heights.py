@@ -13,10 +13,10 @@ from terrablender.providers import import_buildings
 from terrablender.terrain import elevation_at, import_raster, make_terrain, read_grid
 
 
-def citygml(path, srs="urn:ogc:def:crs,crs:EPSG::31256", ground=4.0, height=12.0, count=3):
+def citygml(path, srs="urn:ogc:def:crs,crs:EPSG::31256", ground=4.0, height=12.0, count=3, west=4500):
     buildings = []
     for index in range(count):
-        x, y = 4500 + index * 30, 341000
+        x, y = west + index * 30, 341000
         ring = lambda z: " ".join(f"{px} {py} {z}" for px, py in
                                   ((x, y), (x + 10, y), (x + 10, y + 10), (x, y + 10), (x, y)))
         buildings.append(f"""
@@ -173,3 +173,28 @@ def test_generation_and_terrain_rebuild_follow_height_reference(tmp_path):
     terrain = project.state("terrain")
     assert os.path.basename(terrain["path"]) == project.jobs()[0]["id"]
     assert (project.file(terrain["path"]) / "terrain.blend").is_file()
+
+
+def test_import_saves_the_viewport_preview(tmp_path):
+    from terrablender.preview_cache import PreviewCache, cache_directory
+
+    project, _ = terrain_project(tmp_path, vertical={"mode": "terrain"})
+    directory = project.file("assets/terrain/fixture")
+    project.set_state("terrain", {"path": project.relative(directory), "sources": {}, "coverage": []})
+    for path in cache_directory(project).glob("*.npz"):
+        path.unlink()
+    import_buildings(project, citygml(tmp_path / "tile.gml"), vertical={"mode": "terrain"})
+    import_buildings(project, citygml(tmp_path / "second.gml", count=2, ground=9.0, west=4600))
+    saved = sorted(path.name for path in cache_directory(project).glob("*.npz"))
+    assert len(saved) == 2  # Written by the two imports, one per source.
+    cache, messages = PreviewCache(), []
+    try:
+        triangles, owners, _, warnings = cache.load(project, project.building_summaries(), directory, messages.append)
+        assert not messages and not warnings  # Nothing left for the viewport to build.
+        for path in cache_directory(project).glob("*.npz"):
+            path.unlink()
+        rebuilt, rebuilt_owners, _, _ = PreviewCache().load(project, project.building_summaries(), directory)
+    finally:
+        cache.close()
+    assert np.allclose(np.sort(triangles.reshape(-1)), np.sort(rebuilt.reshape(-1)))
+    assert np.array_equal(np.bincount(owners), np.bincount(rebuilt_owners))

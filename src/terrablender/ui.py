@@ -215,6 +215,7 @@ class MainWindow(QMainWindow):
         self.scene_signals.ready.connect(self.scene_loaded)
         self.scene_signals.progress.connect(lambda message: self.statusBar().showMessage(message))
         self.last_scene_load = 0.0
+        self.scene_duration = 0.0
         self.output_by_building = {}
         self.workshop_key = None
         self.auto_done = set()
@@ -1136,9 +1137,10 @@ class MainWindow(QMainWindow):
             self.auto_step(rows, paused)
             self.update_workshop_job()
         revision = (self.project.path, self.project.revision())
-        # While imports keep changing a large project, reload at most every few seconds.
-        busy = len(self.buildings) > 20000 and any(row["state"] == "running" for row in rows)
-        due = not busy or time.monotonic() - self.last_scene_load > 4.0
+        # While jobs keep changing the project, wait at least three times as long as the last reload took
+        # (and a second), so reloading never takes most of the time; when they finish, reload at once.
+        busy = any(row["state"] == "running" for row in rows)
+        due = not busy or time.monotonic() - self.last_scene_load > max(1.0, 3 * self.scene_duration)
         if revision != self.scene_revision and self.scene_task is None and due:
             self.scene_revision = revision
             self.last_scene_load = time.monotonic()
@@ -1147,6 +1149,7 @@ class MainWindow(QMainWindow):
 
     def scene_loaded(self, revision, scene, error):
         self.scene_task = None
+        self.scene_duration = time.monotonic() - self.last_scene_load
         if not self.project or revision[0] != self.project.path:
             return
         if error:

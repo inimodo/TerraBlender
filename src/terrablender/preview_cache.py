@@ -14,6 +14,7 @@ import json
 import multiprocessing
 import os
 import tempfile
+import time
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
@@ -464,10 +465,16 @@ def build_source(project_path: str, source_id: str, terrain_directory: str | Non
 
 
 class PreviewCache:
-    """Builds and loads the cached source geometry; owns a process pool sized to the machine."""
+    """Builds and loads the cached source geometry; owns a process pool sized to the machine.
+
+    While imports keep adding sources, each source's arrays are kept in memory so a reload reads only the
+    new ones, and the combined scene file is written only once the set of sources stops changing (two
+    loads in a row with the same sources, or the first load after opening the project)."""
 
     def __init__(self):
         self.pool = None
+        self.memory: dict[str, dict] = {}
+        self.last_names: tuple | None = None
 
     def executor(self):
         if self.pool is None:
@@ -479,9 +486,17 @@ class PreviewCache:
         if self.pool is not None:
             self.pool.shutdown(wait=False, cancel_futures=True)
             self.pool = None
+        self.memory.clear()
+
+    def source_arrays(self, path: Path) -> dict:
+        if path.name not in self.memory:
+            with np.load(path, allow_pickle=False) as arrays:
+                self.memory[path.name] = {name: arrays[name] for name in
+                                          ("ids", "triangles", "owners", "mismatch", "failures")}
+        return self.memory[path.name]
 
     def load(self, project: Project, summaries: list[dict], terrain_directory: Path | None, progress=None):
-        """Return (ids, triangles, owners, mismatch samples, warnings) for every building in summaries."""
+        """Return (triangles, owners, mismatch samples, warnings) for every building in summaries."""
         terrain = str(terrain_directory) if terrain_directory else None
         directory = cache_directory(project)
         by_source: dict[str, list[str]] = {}
@@ -505,39 +520,54 @@ class PreviewCache:
                 for item in arguments:
                     build_source(*item)
         index = {row["id"]: position for position, row in enumerate(summaries)}
+        names = tuple(sorted(path.name for path in files.values()))
         # One combined file per set of sources: reopening reads a single file instead of one per source.
-        names = sorted(path.name for path in files.values())
-        combined = directory / f"scene-{hashlib.sha256(json.dumps(names).encode()).hexdigest()[:32]}.npz"
-        if not combined.is_file():
-            ids, chunks, owner_chunks, mismatch, failures = [], [], [], [], []
-            for path in files.values():
-                with np.load(path, allow_pickle=False) as arrays:
-                    if len(arrays["ids"]):
-                        owner_chunks.append(arrays["owners"].astype(np.int64) + len(ids))
-                        ids.extend(arrays["ids"].tolist())
-                        chunks.append(arrays["triangles"])
-                    mismatch.extend(arrays["mismatch"].tolist())
-                    failures.extend(arrays["failures"].tolist())
-            with tempfile.NamedTemporaryFile(dir=directory, suffix=".npz", delete=False) as stream:
-                np.savez(stream, ids=np.array(ids, dtype="U32"),
-                         triangles=np.concatenate(chunks) if chunks else np.zeros((0, 3, 3), np.float32),
-                         owners=(np.concatenate(owner_chunks) if owner_chunks else np.zeros(0)).astype(np.uint32),
-                         mismatch=np.array(mismatch, np.float64), failures=np.array(failures[:20], dtype=str))
-                temporary = Path(stream.name)
-            temporary.replace(combined)
-        with np.load(combined, allow_pickle=False) as arrays:
-            mapping = np.array([index.get(identity, -1) for identity in arrays["ids"].tolist()], dtype=np.int64)
-            owners = mapping[arrays["owners"]] if len(mapping) else np.zeros(0, np.int64)
-            keep = owners >= 0
-            chunks = [arrays["triangles"][keep] if not keep.all() else arrays["triangles"]]
-            owner_chunks = [owners[keep].astype(np.uint32)]
-            mismatch = arrays["mismatch"].tolist()
-            warnings = [f"Preview unavailable for building {item}" for item in arrays["failures"].tolist()]
-        # Keep the cache to the current sources.
-        current = {path.name for path in files.values()} | {combined.name}
+        combined = directory / f"scene-{hashlib.sha256(json.dumps(list(names)).encode()).hexdigest()[:32]}.npz"
+        stable = self.last_names is None or self.last_names == names
+        first = self.last_names is None
+        self.last_names = names
+        if combined.is_file() and (first or not self.memory):
+            self.memory.clear()
+            with np.load(combined, allow_pickle=False) as arrays:
+                ids, triangles_all, owners_all = arrays["ids"], arrays["triangles"], arrays["owners"]
+                mismatch, failures = arrays["mismatch"].tolist(), arrays["failures"].tolist()
+        else:
+            ids, chunks, owner_chunks, mismatch, failures, count = [], [], [], [], [], 0
+            for name in names:
+                arrays = self.source_arrays(directory / name)
+                if len(arrays["ids"]):
+                    owner_chunks.append(arrays["owners"].astype(np.int64) + count)
+                    count += len(arrays["ids"])
+                    ids.append(arrays["ids"])
+                    chunks.append(arrays["triangles"])
+                mismatch.extend(arrays["mismatch"].tolist())
+                failures.extend(arrays["failures"].tolist())
+            for name in set(self.memory) - set(names):
+                del self.memory[name]
+            ids = np.concatenate(ids) if ids else np.zeros(0, "U32")
+            triangles_all = np.concatenate(chunks) if chunks else np.zeros((0, 3, 3), np.float32)
+            owners_all = (np.concatenate(owner_chunks) if owner_chunks else np.zeros(0)).astype(np.uint32)
+            if stable and not combined.is_file():
+                with tempfile.NamedTemporaryFile(dir=directory, suffix=".npz", delete=False) as stream:
+                    np.savez(stream, ids=ids, triangles=triangles_all, owners=owners_all,
+                             mismatch=np.array(mismatch, np.float64), failures=np.array(failures[:20], dtype=str))
+                    temporary = Path(stream.name)
+                temporary.replace(combined)
+                self.memory.clear()  # The combined file now holds them; keep one copy in memory, not two.
+        mapping = np.array([index.get(identity, -1) for identity in ids.tolist()], dtype=np.int64)
+        owners = mapping[owners_all] if len(mapping) else np.zeros(0, np.int64)
+        keep = owners >= 0
+        triangles_all = triangles_all[keep] if not keep.all() else triangles_all
+        owners_all = owners[keep].astype(np.uint32)
+        warnings = [f"Preview unavailable for building {item}" for item in failures]
+        # Keep the cache to the current sources. A file written in the last minutes may belong to an import
+        # that is committing right now (its preview is saved just before its buildings), so it stays.
+        current = set(names) | {combined.name}
+        recent = time.time() - 600
         for stale in directory.glob("*.npz"):
-            if stale.name not in current:
-                stale.unlink(missing_ok=True)
-        triangles_all = np.concatenate(chunks) if chunks else np.zeros((0, 3, 3), np.float32)
-        owners_all = np.concatenate(owner_chunks) if owner_chunks else np.zeros(0, np.uint32)
+            try:
+                if stale.name not in current and stale.stat().st_mtime < recent:
+                    stale.unlink(missing_ok=True)
+            except OSError:
+                pass
         return triangles_all, owners_all, mismatch, warnings

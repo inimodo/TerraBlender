@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import numpy as np
 from pyproj import CRS, Geod, Transformer
 from shapely import force_2d, make_valid, transform
 from shapely.geometry import MultiPolygon, Polygon, box
@@ -106,6 +107,31 @@ def local_geometry(geometry, source_crs, settings, *, transformer=None):
         return x - origin_x, y - origin_y
 
     return polygonal(transform(geometry, local, interleaved=False))
+
+
+def polygonal_all(geometries) -> np.ndarray:
+    """polygonal() for an array of geometries, vectorized for the usual valid polygons."""
+    import shapely
+
+    geometries = shapely.make_valid(shapely.force_2d(np.asarray(geometries, dtype=object)))
+    kinds = shapely.get_type_id(geometries)
+    for index in np.flatnonzero((kinds != 3) & (kinds != 6)):      # not a Polygon or MultiPolygon
+        geometries[index] = polygonal(geometries[index])
+    return geometries
+
+
+def local_geometries(geometries, settings, transformer) -> np.ndarray:
+    """local_geometry() for many geometries: one reprojection call for all their coordinates."""
+    import shapely
+
+    origin_x, origin_y, _ = settings["origin"]
+
+    def local(coordinates):
+        x, y = transformer.transform(coordinates[:, 0], coordinates[:, 1], errcheck=True)
+        return np.column_stack([np.asarray(x) - origin_x, np.asarray(y) - origin_y])
+
+    geometries = shapely.force_2d(np.asarray(geometries, dtype=object))
+    return polygonal_all(shapely.transform(geometries, local))
 
 
 def local_bounds(region: Region, settings: dict) -> tuple[float, float, float, float]:

@@ -7,6 +7,7 @@ import json
 import multiprocessing
 import os
 import re
+import sqlite3
 import threading
 import traceback
 from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, ThreadPoolExecutor, wait
@@ -79,34 +80,70 @@ class Worker:
         """Download and import OpenStreetMap buildings, part by part for large areas.
 
         Each part is imported as soon as it is downloaded, so buildings appear while the rest is
-        fetched. Parts already imported are skipped when an interrupted job is retried."""
+        fetched, and the next part downloads while the current one imports (downloads themselves stay
+        one request at a time). Parts already imported are skipped when an interrupted job is retried."""
+        from concurrent.futures import ThreadPoolExecutor
+
         parts = osm_parts(region)
         endpoints = Endpoints()     # servers that answer are tried first for the following parts
         # One project CRS for the whole area, chosen from its centre rather than from the first part.
         ensure_reference(self.project, *region.center)
         imported = skipped = duplicates = empty = 0
         messages = []
-        for index, part in enumerate(parts):
-            label = f"Part {index + 1} of {len(parts)} · " if len(parts) > 1 else ""
-            self.job_progress(job_id, f"{label}Downloading OpenStreetMap buildings")
-            path = download_osm(self.project, part, refresh, check_cancel,
-                                lambda message: self.job_progress(job_id, label + message), endpoints)
-            check_cancel()
-            if not refresh and osm_part_imported(self.project, path):
-                continue
-            self.job_progress(job_id, f"{label}Importing buildings")
+        status = {"download": "", "import": ""}
+        stopped = threading.Event()
+
+        def show():
             try:
-                message = import_buildings(self.project, path, osm=True, region=part, check_cancel=check_cancel)
-            except ValueError as error:
-                # Water, forest or fields: a part of a large area may have no buildings at all.
-                if len(parts) > 1 and ("no usable building" in str(error) or "No valid building" in str(error)):
-                    empty += 1
-                    continue
-                raise
-            messages.append(message)
-            imported += count(r"Imported (\d+) buildings", message)
-            skipped += count(r"Skipped (\d+)", message)
-            duplicates += count(r"(\d+) already present", message) + count(r"All (\d+) buildings are already", message)
+                self.job_progress(job_id, " · ".join(text for text in (status["import"], status["download"]) if text))
+            except sqlite3.OperationalError:
+                pass        # The database is busy with an import; the next update shows the progress.
+
+        def label(index):
+            return f"Part {index + 1} of {len(parts)} · " if len(parts) > 1 else ""
+
+        def cancel_download():
+            if stopped.is_set():
+                raise Cancelled("The job stopped.")
+            check_cancel()
+
+        def download(index):
+            def progress(message):
+                status["download"] = label(index) + message
+                show()
+            path = download_osm(self.project, parts[index], refresh, cancel_download, progress, endpoints)
+            status["download"] = ""
+            return path
+
+        with ThreadPoolExecutor(max_workers=1) as downloader:
+            upcoming = downloader.submit(download, 0)
+            try:
+                for index in range(len(parts)):
+                    path = upcoming.result()
+                    check_cancel()
+                    if index + 1 < len(parts):
+                        upcoming = downloader.submit(download, index + 1)
+                    if not refresh and osm_part_imported(self.project, path):
+                        continue
+                    status["import"] = f"{label(index)}Importing buildings"
+                    show()
+                    try:
+                        message = import_buildings(self.project, path, osm=True, region=parts[index],
+                                                   check_cancel=check_cancel)
+                    except ValueError as error:
+                        # Water, forest or fields: a part of a large area may have no buildings at all.
+                        if len(parts) > 1 and ("no usable building" in str(error) or "No valid building" in str(error)):
+                            empty += 1
+                            continue
+                        raise
+                    finally:
+                        status["import"] = ""
+                    messages.append(message)
+                    imported += count(r"Imported (\d+) buildings", message)
+                    skipped += count(r"Skipped (\d+)", message)
+                    duplicates += count(r"(\d+) already present", message) + count(r"All (\d+) buildings are already", message)
+            finally:
+                stopped.set()       # A download still running for a later part stops at its next check.
         if len(parts) == 1:
             return messages[0] if messages else "OpenStreetMap buildings for this area are already imported."
         summary = f"Imported {imported:,} buildings from OpenStreetMap in {len(parts)} parts. Skipped {skipped:,}."

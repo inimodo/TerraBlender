@@ -191,13 +191,16 @@ Limits: openings are rectangles, so arched and Gothic windows taller than 3.8 m 
 TerraBlender is built for projects with thousands of CityGML tiles and hundreds of thousands of buildings:
 
 - **Parallel imports.** When several files are queued, each CPU core parses and reprojects one file in its own process. The project database receives the results one file at a time. Duplicate checks use indexed footprint bounds, so import time per file stays constant as the project grows.
-- **Preview cache.** The first time a project opens, all cores prepare the building previews and save them in `cache/preview`. Later opens read one cached file instead of reading every building's geometry again. The cache is rebuilt automatically for a source when its buildings, terrain or height reference change. You can delete the folder at any time.
+- **Previews built during import.** Each import worker also triangulates its file's buildings for the source view and saves them in `cache/preview`, so buildings appear as soon as their file is imported. Triangulation is vectorized across all buildings of a file. While imports run, the view reloads at a pace set by how long a reload takes, and keeps finished files in memory.
+- **Preview cache.** Later opens read one combined cached file instead of every building's geometry. The cache is rebuilt automatically for a source when its buildings, terrain or height reference change. You can delete the folder at any time.
+- **OpenStreetMap.** Footprints are parsed, reprojected and checked for overlaps with measured buildings in bulk. Large areas download the next part while the current part imports; requests to the public servers stay one at a time.
 - **One draw call.** The source view draws all buildings of the project in one batch. Selection and status colours change without rebuilding geometry. The building list loads rows only as they scroll into view.
 - **Older projects** are upgraded automatically on first open. This adds the bounds index and takes a few seconds for large projects.
 
-Measured on a 4-core machine without a GPU, using 1,400 CityGML tiles (140,000 buildings, 538 MB):
-- Importing all tiles took 52 s.
-- The first open took 28 s; later opens took about 4 s.
+Measured on a 4-core machine without a GPU:
+- 55 real Vienna LoD2 tiles (1 GB, 8,259 buildings): imported and shown in the desktop app in 22 s (previously 46 s).
+- 1,400 synthetic CityGML tiles (140,000 buildings, 538 MB): imported in 52 s; later opens take about 4 s.
+- 60,000 OpenStreetMap footprints next to those 8,259 CityGML buildings: imported in 8 s (previously 21 s), with 11,028 overlapping footprints left out in favour of the measured buildings.
 
 ## Scope and data quality
 

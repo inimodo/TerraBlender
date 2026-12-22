@@ -21,12 +21,13 @@ from pathlib import Path
 
 import numpy as np
 from pyproj import CRS, Transformer
+import shapely
 from shapely import STRtree, normalize
-from shapely.geometry import LineString, MultiPolygon, Polygon, mapping, shape
+from shapely.geometry import LineString, MultiPolygon, Polygon, shape
 from shapely.ops import polygonize, unary_union
 
 from . import __version__
-from .geo import Region, WGS84, ensure_reference, local_geometry, polygonal
+from .geo import Region, WGS84, ensure_reference, local_geometries, polygonal, polygonal_all
 from .project import Project, now
 
 
@@ -274,18 +275,22 @@ def osm_features(document: dict) -> tuple[list[Footprint], int]:
             continue
         results.append(Footprint(f"relation/{element['id']}", result, element.get("tags", {})))
         used_ways.update(member["ref"] for member in members if member.get("type") == "way")
-    for element in elements:
-        if element["type"] != "way" or element["id"] in used_ways:
-            continue
-        points = coordinates(element.get("geometry", []))
-        if len(points) < 4 or points[0] != points[-1]:
-            skipped += 1
-            continue
-        geometry = polygonal(Polygon(points))
-        if geometry.is_empty:
-            skipped += 1
-            continue
-        results.append(Footprint(f"way/{element['id']}", geometry, element.get("tags", {})))
+    ways = [element for element in elements if element["type"] == "way" and element["id"] not in used_ways]
+    coordinates_of = [element.get("geometry") or [] for element in ways]
+    closed = [len(points) >= 4 and points[0] == points[-1] for points in coordinates_of]
+    skipped += closed.count(False)
+    ways = [element for element, keep in zip(ways, closed) if keep]
+    if ways:
+        # All ways in one go: their rings, polygons and validity checks are built by GEOS directly.
+        lengths = [len(element["geometry"]) for element in ways]
+        flat = np.array([(point["lon"], point["lat"]) for element in ways for point in element["geometry"]],
+                        dtype=np.float64)
+        rings = shapely.linearrings(flat, indices=np.repeat(np.arange(len(ways)), lengths))
+        geometries = polygonal_all(shapely.polygons(rings))
+        empty = shapely.is_empty(geometries)
+        skipped += int(empty.sum())
+        results += [Footprint(f"way/{element['id']}", geometry, element.get("tags", {}))
+                    for element, geometry, bad in zip(ways, geometries, empty) if not bad]
     return results, skipped
 
 
@@ -405,7 +410,10 @@ def overpass_query(project: Project, region: Region, refresh: bool, endpoints: E
         raise OverpassUnavailable("No Overpass server answered (" + "; ".join(failures) + ").")
     if document.get("remark") and "runtime error" in document["remark"]:
         raise OverpassTooLarge(document["remark"])
-    osm_features(document)
+    if not isinstance(document, dict) or not isinstance(document.get("elements"), list):
+        raise ValueError("The Overpass response does not contain building data.")
+    if document.get("remark"):
+        raise ValueError(f"Overpass returned an incomplete result. {document['remark']}")
     # Keep an immutable copy even when the cached query is refreshed.
     with tempfile.NamedTemporaryFile(dir=cached.parent, delete=False) as stream:
         stream.write(payload)
@@ -607,20 +615,23 @@ def prepare_import(project_path: str, source: str, source_crs: str | None, licen
         endpoint = recorded.read_text(encoding="utf-8").strip() if recorded.is_file() else OVERPASS_ENDPOINT
         metadata.update(attribution=OSM_ATTRIBUTION, endpoint=endpoint, region=region.values() if region else None)
     surfaces_of = local_surfaces(features, projection, settings["origin"])
+    locals_ = local_geometries([feature.geometry for feature in features], settings, projection)
+    usable = ~shapely.is_empty(locals_) & (shapely.area(locals_) >= 0.01)
+    skipped += int((~usable).sum())
+    footprints = shapely.to_geojson(locals_[usable])
+    bounds = shapely.bounds(locals_[usable]).tolist()
     rows, previews = [], []
-    for feature, surfaces in zip(features, surfaces_of):
-        local = local_geometry(feature.geometry, crs, settings, transformer=projection)
-        if local.is_empty or local.area < 0.01:
-            skipped += 1
-            continue
+    chosen = [(feature, surfaces, local) for feature, surfaces, local, keep
+              in zip(features, surfaces_of, locals_, usable) if keep]
+    for (feature, surfaces, local), footprint, box_ in zip(chosen, footprints, bounds):
         building_id = uuid.uuid5(uuid.NAMESPACE_URL, f"terrablender:{namespace}/{feature.external_id}").hex
         name = feature.properties.get("name") or f"Building {feature.external_id}"
         height, height_source = height_and_source(feature.properties)
         listed = [{"role": role, "rings": [ring.tolist() for ring in rings]} for role, rings in surfaces] \
             if surfaces else None
-        rows.append((building_id, feature.external_id, str(name), json.dumps(mapping(local)),
+        rows.append((building_id, feature.external_id, str(name), footprint,
                      json.dumps(feature.properties, ensure_ascii=False), json.dumps(listed) if listed else None,
-                     height, height_source, *local.bounds))
+                     height, height_source, *box_))
         previews.append({"id": building_id, "footprint": local, "height": height,
                          "surfaces": [{"role": role, "rings": rings} for role, rings in surfaces] if surfaces else None})
     preview = None
@@ -629,7 +640,8 @@ def prepare_import(project_path: str, source: str, source_crs: str | None, licen
     except Exception as error:  # The viewport builds the preview itself when this fails.
         logging.warning("Preview of %s could not be prepared during import: %s", filename, error)
     return {"provider": provider, "retained": str(retained), "digest": digest, "metadata": metadata,
-            "filename": filename, "rows": rows, "skipped": skipped, "preview": preview}
+            "filename": filename, "rows": rows, "skipped": skipped, "preview": preview,
+            "geometries": shapely.to_wkb(locals_[usable]).tolist()}
 
 
 def local_surfaces(features: list[Footprint], projection: Transformer, origin) -> list[list | None]:
@@ -672,7 +684,8 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
     """Resolve duplicates against buildings already in the project and write the new rows."""
     rows, filename, provider = prepared["rows"], prepared["filename"], prepared["provider"]
     skipped = prepared["skipped"]
-    geometries = [shape(json.loads(row[3])) for row in rows]
+    geometries = list(shapely.from_wkb(prepared["geometries"])) if "geometries" in prepared else \
+        [shape(json.loads(row[3])) for row in rows]
     duplicates, replaced, kept = 0, [], 0
     columns = "b.id, b.external_id, b.footprint, b.active_version"
     if rows:
@@ -681,7 +694,7 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
         if osm:
             # Measured or user-supplied buildings take precedence over OpenStreetMap footprints.
             others = project.buildings_near(bounds, 1.0, "s.provider != 'OpenStreetMap'", columns=columns)
-            overlap = overlapping(geometries, others)
+            overlap = overlapping(geometries, footprints_of(others))
             duplicates = len(overlap)
             rows = [row for index, row in enumerate(rows) if index not in overlap]
         else:
@@ -695,14 +708,13 @@ def commit_import(project: Project, prepared: dict, osm: bool) -> str:
                 by_external.setdefault(row["external_id"], []).append(row)
             for index, row in enumerate(rows):
                 candidates = by_external.get(row[1])
-                if candidates and overlapping([geometries[index]], candidates, share=0.8):
+                if candidates and overlapping([geometries[index]], footprints_of(candidates), share=0.8):
                     duplicates += 1
                     rows[index] = None
             geometries = [geometry for geometry, row in zip(geometries, rows) if row]
             rows = [row for row in rows if row]
             existing = project.buildings_near(bounds, 1.0, "s.provider = 'OpenStreetMap'", columns=columns)
-            matches = overlapping([shape(json.loads(row["footprint"])) for row in existing],
-                                  [{"footprint": json.dumps(mapping(geometry))} for geometry in geometries])
+            matches = overlapping(footprints_of(existing), geometries)
             for index in sorted(matches):
                 row = existing[index]
                 # Generated OSM buildings keep their assets; only untouched footprints are replaced.
@@ -770,18 +782,27 @@ def save_import_preview(project: Project, preview: dict, source_id: str, metadat
     save_preview(cache_directory(project) / f"{key}.npz", preview)
 
 
-def overlapping(geometries, rows, share=0.5) -> set[int]:
+def footprints_of(rows) -> list:
+    """The footprints of building rows, parsed in one call."""
+    return list(shapely.from_geojson([row["footprint"] for row in rows])) if rows else []
+
+
+def overlapping(geometries, footprints, share=0.5) -> set[int]:
     """Indices of geometries that cover at least ``share`` of themselves or of an existing footprint."""
-    if not geometries or not rows:
+    if not len(geometries) or not len(footprints):
         return set()
-    footprints = [shape(json.loads(row["footprint"])) for row in rows]
+    geometries, footprints = np.asarray(geometries, dtype=object), np.asarray(footprints, dtype=object)
     tree = STRtree(footprints)
-    found = set()
-    for index, geometry in enumerate(geometries):
-        for candidate in tree.query(geometry, predicate="intersects"):
-            other = footprints[candidate]
-            common = geometry.intersection(other).area
-            if common >= share * min(geometry.area, other.area):
-                found.add(index)
-                break
-    return found
+    index, candidate = tree.query(geometries, predicate="intersects")
+    if not len(index):
+        return set()
+    smaller = np.minimum(shapely.area(geometries[index]), shapely.area(footprints[candidate]))
+    # Their bounding boxes' overlap bounds the common area: most touching pairs are ruled out without
+    # computing an intersection.
+    first, second = shapely.bounds(geometries[index]), shapely.bounds(footprints[candidate])
+    width = np.minimum(first[:, 2], second[:, 2]) - np.maximum(first[:, 0], second[:, 0])
+    height = np.minimum(first[:, 3], second[:, 3]) - np.maximum(first[:, 1], second[:, 1])
+    possible = np.clip(width, 0, None) * np.clip(height, 0, None) >= share * smaller
+    index, candidate, smaller = index[possible], candidate[possible], smaller[possible]
+    common = shapely.area(shapely.intersection(geometries[index], footprints[candidate]))
+    return set(index[common >= share * smaller].tolist())

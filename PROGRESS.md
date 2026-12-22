@@ -375,3 +375,31 @@
 - Files: `providers.py`, `jobs.py`, `README.md`, `tests/test_osm.py`.
 - Tests: 62 pass, 1 skipped. New: a replay of the reported failure (502, error page, untrusted certificate) that recovers after two busy rounds, skips the untrusted server and keeps using the server that answered; a readable error when every server stays down.
 - Known issues: the public Overpass servers can be overloaded for long periods. Not verified live: Overpass is blocked from the development container. Only instances listed in the OpenStreetMap wiki are used.
+
+## 2026-12-22 — Import performance: CityGML and OpenStreetMap
+
+- **Building previews:** triangulation is vectorized across all buildings of a source. Triangles and convex quads are taken directly. Other surfaces, including those with holes, are triangulated in one constrained-Delaunay call and mapped back to their own 3D vertices. Only surfaces whose projection is invalid use the exact per-surface path. On 2,500 real Vienna buildings this took 3.4 s instead of 19.8 s, with the same 5 failures (invalid source rings) and matching output: one building is re-triangulated with an equal area.
+- **CityGML import:**
+  - The parser resolves tag names once per document and uses C-level tag filters.
+  - All surface rings of a file are reprojected in one call.
+  - The import worker builds the file's previews and saves them under the key the viewport reads. Imported buildings no longer wait for a separate "Preparing previews" pass.
+  - The viewport keeps per-source previews in memory while imports run and writes the combined scene file only once the sources stop changing. Reloads wait at least three times their last duration.
+  - Preview files from the last 10 minutes are not removed as stale, because an import may be committing.
+- **OpenStreetMap import:**
+  - Ways are parsed, reprojected (one call), validated, serialized (`to_geojson`) and overlap-checked against measured buildings in bulk, with bounding-box pre-filtering.
+  - Overpass answers are no longer parsed into polygons twice.
+  - Large-area jobs download the next part while the current part imports. Requests to the public servers stay one at a time with the same pauses, and a stopped job stops its prefetch.
+- **Measured on 4 cores, no GPU:**
+  - 55 real Vienna LoD2 tiles (1 GB, 8,259 buildings) in the desktop app: jobs done at 18.8 s and scene ready at 21.9 s (before: 19.2 s and 45.6 s).
+  - Worker only: 15.6 s including previews; the scene then loads in 0.5 s.
+  - 60,000 synthetic OSM footprints over the same area: 8.1 s (before: 21.2 s), with identical results (48,972 imported, 11,028 duplicates of CityGML buildings).
+- **Files:**
+  - `src/terrablender/preview_cache.py`, `providers.py`, `geo.py`, `jobs.py`, `ui.py`.
+  - `tests/test_heights.py`: new test that an import saves the viewport preview and that it equals a rebuild, with terrain-based heights.
+  - `README.md`.
+- **Tests:** 63 passed, 1 skipped; pyflakes clean.
+- **Known issues:**
+  - XML parsing is now the floor for CityGML, at about 0.5 s per 37 MB file per core with the standard C parser.
+  - In the offscreen benchmark, the remaining UI pauses come from the software renderer; the GPU path was not measurable in Cloud.
+  - Live Overpass downloads were not measurable because the host is blocked in Cloud.
+- **Next:** profile on the user's 1,400-tile project and a Windows GPU machine; consider lxml parsing and a binary surface format if parsing remains the bottleneck.

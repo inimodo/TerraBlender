@@ -247,13 +247,14 @@ def read_relief(jobs: list[dict], device: str, check_cancel, progress) -> None:
             check_cancel()
             progress(f"Reading the relief of material {number + 1} of {len(jobs)} · {MATERIALS[job['key']].label}")
             size = 768
-            margin = 64
+            # The picture continues around its borders, where the model is less reliable; most of that is cut off again.
+            margin, spare = 40, 104
             small = cv2.resize(job["image"], (size, size), interpolation=cv2.INTER_AREA)
-            wide = np.pad(small, ((margin, margin), (margin, margin), (0, 0)), mode="wrap")
+            wide = np.pad(small, ((margin + spare,) * 2, (margin + spare,) * 2, (0, 0)), mode="wrap")
             with torch.inference_mode():
                 found = pipeline(Image.fromarray(np.round(wide * 255).astype(np.uint8)), num_inference_steps=4, ensemble_size=1,
                                  processing_resolution=0, generator=torch.Generator("cpu").manual_seed(0)).prediction[0]
-            job["normal"] = seamless(np.asarray(found, np.float32), margin)
+            job["normal"] = seamless(np.asarray(found, np.float32)[spare:-spare, spare:-spare], margin)
     finally:
         del pipeline
         release(device)
@@ -378,7 +379,7 @@ def create(project: Project, wanted: dict, options: dict, check_cancel, progress
         height = maps["height"]
         if "image" in job:
             normal = cv2.resize(job["normal"], (pixels, pixels), interpolation=cv2.INTER_CUBIC)
-            seen = height_from_normals(normal, 9)
+            seen = height_from_normals(normal, 14)
             fine = detail_height(picture, pixels / 60)
             height = 0.6 * height + 0.15 * seen + 0.25 * fine if material.layout in BUILT else 0.55 * seen + 0.45 * fine
             low, high = np.percentile(height, [0.5, 99.5])

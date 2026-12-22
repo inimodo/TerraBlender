@@ -432,3 +432,15 @@
   - Shap-E shapes are coarse. TripoSG was considered but not included.
   - Roads are part of the terrain texture and grading; there is no separate road or kerb geometry.
 - **Next:** run on the user's GPU machine with real Blender; check detections in more areas; improve photo positions; road and kerb geometry; LODs and collision shapes for assets.
+
+## 2026-12-22 — AI ground: materials generated from all sources, one-click setup
+
+- Request: everything is installed by `start.bat`, with no extra scripts. The terrain must not show the orthophoto as it is. It must be generated from OpenStreetMap, orthophoto, CityGML and elevation together, with AI and in high quality.
+- **Plan change:** AI model weights are kept once in a shared folder (`models` in the TerraBlender folder, or `TERRABLENDER_MODELS`) instead of in each project, because the setup runs before a project exists and they take about 27 GB. Weights already downloaded into a project are still used. All other data stays in the project.
+- **Setup:** `start.bat` runs `first_start.py`: PyTorch build matching the NVIDIA driver, all packages, all models. Complete steps are skipped (0.1 s), interrupted downloads resume, and a failed download does not stop the start. `scripts/install_ai.bat` and the `ai` extra are gone.
+- **Recognition** (`ground.py`, `landcover.py`, `orthophoto.py`, `street_ground.py`): every 0.2 m cell gets one of 17 materials and the reason: seen, mapped or concluded. Sources are FLAIR-HUB land cover on the orthophoto, OpenStreetMap roads, areas and surface tags, building outlines, steepness, and pavement recognised in street photos (SigLIP 2 on views straightened to the ground). The sun direction is measured, so shadows are not mistaken for dark ground.
+- **Materials** (`ground_layouts.py`, `ground_materials.py`): a computed pattern in true size is painted by FLUX.2 klein, its relief is read by Marigold, then it is made seamless, freed of stains and matched to the local colour. Without AI the computed patterns are used and the report says so. Own texture files can replace any material.
+- **Model** (`ground_mesh.py`, `ground_layers.py`): kerbs with ramps, rails with sleepers, zebra crossings and lane lines as geometry in closed chunks; up to 8 material layers per chunk, combined by height with a tint from the orthophoto. Blender and the output view use the same rule.
+- **Interface:** surface settings and a material list with thumbnails, area shares and evidence in the Terrain panel (`material_list.py`): another variant, own words, paving pattern, own files. The orthophoto, map colours and plain surface remain available.
+- Changed as well: `map_data.py` (crossings, road areas, more ground tags; projects made before need one new map download to get crossings), `game_terrain.py`, `blender_worker.py`, `gl_view.py`, `viewport.py`, `terrain.py`, `terrain_panel.py`, `ui.py`, `jobs.py`, `models.py` (new), `segmentation.py`, `asset_ai.py`, `generation.py`, `placement_plan.py`, `pyproject.toml`, README, TASK.
+@@RESULTS@@

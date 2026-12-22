@@ -12,13 +12,15 @@ from pathlib import Path
 
 import numpy as np
 
+from . import models
+
 MODELS = {
     "text": {"id": "openai/shap-e", "name": "Shap-E (text)", "licence": "MIT", "download_gb": 1.8},
     "photo": {"id": "openai/shap-e-img2img", "name": "Shap-E (photo)", "licence": "MIT", "download_gb": 2.1},
 }
 STEPS = 64
 GUIDANCE = {"text": 15.0, "photo": 3.0}
-INSTALL_HINT = 'Install the AI packages with: pip install "terrablender[ai]" (NVIDIA GPUs: install PyTorch with CUDA first).'
+INSTALL_HINT = "Run start.bat again to complete the setup."
 
 
 def installed() -> tuple[bool, str]:
@@ -87,7 +89,6 @@ def create_mesh(project, payload: dict, directory: Path, check_cancel, progress,
         connection.execute("UPDATE jobs SET device = ? WHERE id = ?",
                            ("CPU" if device == "cpu" else f"GPU {device.split(':')[1]}", job_id))
     cache = project.file("cache/models")
-    cache.mkdir(parents=True, exist_ok=True)
     subject = description
     if kind == "photo":
         from PIL import Image
@@ -102,21 +103,22 @@ def create_mesh(project, payload: dict, directory: Path, check_cancel, progress,
     model = MODELS[kind]
     pipeline_class = ShapEImg2ImgPipeline if kind == "photo" else ShapEPipeline
     # Half precision on GPUs; the small half-precision files are used in both cases.
-    options = {"cache_dir": str(cache), "variant": "fp16", "use_safetensors": True,
+    weights = models.folder(model["id"], cache)
+    options = {"cache_dir": weights, "variant": "fp16", "use_safetensors": True,
                "torch_dtype": torch.float16 if device != "cpu" else torch.float32}
 
     def load(local):
         # The renderer's safetensors copy lacks the tables that build the mesh; diffusers reads the complete
         # file as plain weights, without running code from it.
         renderer = ShapERenderer.from_pretrained(model["id"], subfolder="shap_e_renderer", local_files_only=local,
-                                                 cache_dir=str(cache), use_safetensors=False, torch_dtype=options["torch_dtype"])
+                                                 cache_dir=weights, use_safetensors=False, torch_dtype=options["torch_dtype"])
         return pipeline_class.from_pretrained(model["id"], shap_e_renderer=renderer, local_files_only=local, **options)
     progress(f"Loading {model['name']}")
     try:
         try:
             pipeline = load(True)
         except (OSError, ValueError):
-            progress(f"Downloading {model['name']} into the project cache (about {model['download_gb']} GB, first use)")
+            progress(f"Downloading {model['name']} (about {model['download_gb']} GB, first use)")
             pipeline = load(False)
     except (OSError, ValueError) as error:
         raise RuntimeError(f"{model['name']} could not be loaded: {error}") from error

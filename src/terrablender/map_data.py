@@ -25,7 +25,7 @@ from .project import Project
 from .providers import (OSM_ATTRIBUTION, OVERPASS_ENDPOINT, Endpoints, download_osm, metres, osm_parts, register_source,
                         store_input)
 
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # Roads: assumed carriageway widths in metres, used only where OSM has no width or lanes tag.
 ROAD_WIDTHS = {
@@ -61,9 +61,10 @@ LINES = {"road": ("Roads", "#d9b36c"), "path": ("Paths", "#c9c2b2"), "rail": ("R
          "waterway": ("Waterways", "#4f9fe0"), "barrier": ("Walls and fences", "#8d7f74"),
          "tree_row": ("Tree rows", "#5fa35a")}
 AREAS = {"water": ("Water", "#3f8fd6"), "green": ("Green areas", "#58a05a"), "forest": ("Forest", "#3d7f4a"),
-         "parking": ("Parking", "#8c98a8"), "plaza": ("Pedestrian areas", "#c9c2b2"), "sport": ("Sports areas", "#c98f5a")}
+         "parking": ("Parking", "#8c98a8"), "plaza": ("Pedestrian areas", "#c9c2b2"), "sport": ("Sports areas", "#c98f5a"),
+         "roadway": ("Road areas", "#d9b36c")}
 # Groups that can be shown and hidden in the source view.
-GROUPS = {"map_roads": ("Roads, paths and railways", ("road", "path", "rail", "barrier")),
+GROUPS = {"map_roads": ("Roads, paths and railways", ("road", "path", "rail", "barrier", "roadway")),
           "map_areas": ("Water and green areas", ("water", "green", "forest", "parking", "plaza", "sport", "waterway")),
           "map_objects": ("Trees and street furniture", (*OBJECTS, "tree_row"))}
 
@@ -72,12 +73,13 @@ POINT_FILTERS = (
     'node["amenity"~"^(bench|waste_basket|recycling|waste_disposal|bicycle_parking|post_box|fountain)$"]',
     'node["barrier"="bollard"]', 'node["emergency"="fire_hydrant"]', 'node["traffic_sign"]',
     'node["man_made"~"^(street_cabinet|utility_pole)$"]', 'node["advertising"~"^(column|billboard|poster_box)$"]',
-    'node["power"="pole"]',
+    'node["power"="pole"]', 'node["highway"="crossing"]',
 )
 WAY_FILTERS = (
     'way["highway"]', 'way["railway"~"^(rail|tram|light_rail|subway|narrow_gauge|funicular)$"]',
-    'way["waterway"~"^(river|stream|canal|ditch|drain)$"]', 'way["natural"~"^(water|wood|scrub|grassland|tree_row)$"]',
-    'way["landuse"~"^(grass|meadow|forest|village_green|recreation_ground|cemetery|allotments|orchard|vineyard|basin|reservoir)$"]',
+    'way["waterway"~"^(river|stream|canal|ditch|drain)$"]', 'way["natural"~"^(water|wood|scrub|grassland|tree_row|sand|beach|bare_rock|scree|shingle|heath)$"]',
+    'way["landuse"~"^(grass|meadow|forest|village_green|recreation_ground|cemetery|allotments|orchard|vineyard|basin|reservoir|farmland)$"]',
+    'way["area:highway"]', 'way["place"="square"]',
     'way["leisure"~"^(park|garden|pitch|playground|swimming_pool|golf_course)$"]', 'way["amenity"="parking"]',
     'way["barrier"~"^(fence|wall|hedge|retaining_wall|city_wall)$"]',
     'relation["natural"~"^(water|wood)$"]', 'relation["landuse"~"^(grass|meadow|forest|basin|reservoir)$"]',
@@ -113,6 +115,8 @@ def classify_object(tags: dict) -> str | None:
         return "bollard"
     if tags.get("emergency") == "fire_hydrant":
         return "hydrant" if tags.get("fire_hydrant:type", "pillar") == "pillar" else None
+    if highway == "crossing":
+        return "crossing"
     if man_made == "street_cabinet":
         return "street_cabinet"
     if tags.get("advertising"):
@@ -134,6 +138,10 @@ def classify_way(tags: dict, closed: bool) -> tuple[str, str] | None:
         if highway in ROAD_WIDTHS:
             return "line", "road"
         return ("line", "path") if highway in PATH_WIDTHS else None
+    if closed and tags.get("area:highway"):
+        return "area", "roadway" if tags["area:highway"] in ROAD_WIDTHS else "plaza"
+    if closed and tags.get("place") == "square":
+        return "area", "plaza"
     if tags.get("railway"):
         return "line", "rail"
     if natural == "tree_row":
@@ -178,7 +186,8 @@ KEPT_TAGS = ("name", "highway", "lanes", "width", "surface", "bridge", "tunnel",
              "genus", "species", "height", "diameter_crown", "direction", "traffic_sign", "recycling_type", "parking",
              "parking:both", "parking:left", "parking:right", "parking:lane:both", "parking:lane:left",
              "parking:lane:right", "railway", "waterway", "natural", "landuse", "leisure", "barrier", "amenity",
-             "capacity", "area", "shelter", "support", "covered", "indoor", "location")
+             "capacity", "area", "area:highway", "sport", "crossing", "crossing:markings", "crossing:island", "gauge", "place", "service",
+             "embedded", "maxspeed", "shelter", "support", "covered", "indoor", "location")
 
 
 @dataclass

@@ -188,10 +188,8 @@ PANE_BASES = {"glass": "window", "door": "door"}
 
 
 def model_cache(project: Project) -> Path:
-    """AI model weights live in the project, like every other download, and are reused."""
-    path = project.path / "cache" / "models"
-    path.mkdir(parents=True, exist_ok=True)
-    return path
+    """Where earlier versions kept AI model weights; used only while the shared folder lacks a model (see ``models``)."""
+    return project.path / "cache" / "models"
 
 
 def detect_all(project, facades, textures, settings, job_id=None, progress=lambda message: None):

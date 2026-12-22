@@ -8,13 +8,16 @@ import logging
 import time
 from dataclasses import dataclass, field, replace
 
+import cv2
 import numpy as np
 from PIL import Image
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QBrush, QColor, QCursor, QLinearGradient, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import QWidget
 
+from . import ground_materials
 from .gl_view import MeshRenderer, triangle_buffer
+from .ground_layouts import MATERIALS
 from .heights import MISMATCH_WARNING_M
 from .street_imagery import merge_catalogues, photo_positions
 from .game_terrain import game_scale
@@ -208,6 +211,33 @@ def vertex_normals(vertices: np.ndarray, triangles: np.ndarray) -> np.ndarray:
 
 
 @dataclass
+class GroundMaterials:
+    """The ground materials of a generated terrain, shared by its chunks."""
+    keys: list
+    tiles: list                 # metres per repetition
+    natural: list
+    colors: np.ndarray          # (materials, size, size, 4): colour and height
+    reliefs: np.ndarray         # normal and roughness
+
+    SIZE = 512
+
+    @classmethod
+    def load(cls, root, records: dict):
+        keys, colors, reliefs = [], [], []
+        for key, record in records.items():
+            folder = root / record["path"]
+            images = []
+            for name in ground_materials.FILES[:2]:
+                with Image.open(folder / name) as image:
+                    images.append(cv2.resize(np.asarray(image), (cls.SIZE, cls.SIZE), interpolation=cv2.INTER_AREA))
+            keys.append(key)
+            colors.append(images[0])
+            reliefs.append(images[1])
+        return cls(keys, [float(records[key]["tile_m"]) for key in keys], [MATERIALS[key].natural for key in keys],
+                   np.stack(colors), np.stack(reliefs))
+
+
+@dataclass
 class TerrainMesh:
     """An indexed terrain grid shared with Blender, drawn with smooth hillshading."""
 
@@ -219,18 +249,29 @@ class TerrainMesh:
     height_range: tuple
     fallback: DisplayMesh
     plain: DisplayMesh | None = None    # the painter fallback without imagery
+    parts: np.ndarray | None = None     # per vertex: ground, kerb, rail, sleeper or marking
+    layers: dict | None = None          # masks and tint of a layered ground
+    materials: GroundMaterials | None = None
     building_id = None
     kind = "terrain"
     colors = ()
 
     @classmethod
-    def create(cls, vertices, faces, uv, texture_path=None, coarse=None, normals=None, height_range=None):
+    def create(cls, vertices, faces, uv, texture_path=None, coarse=None, normals=None, height_range=None,
+               more_triangles=None, parts=None):
         vertices = np.asarray(vertices, dtype=np.float32)
         faces = np.asarray(faces, dtype=np.int64)
         if faces.shape[1] == 4:
             triangles = np.concatenate([faces[:, [0, 1, 2]], faces[:, [0, 2, 3]]])
         else:
             triangles = faces
+        owners = None
+        if parts is not None:
+            owners = np.zeros(len(vertices), np.float32)
+            owners[faces.ravel()] = np.repeat(parts[:len(faces)], faces.shape[1])
+            if len(more_triangles):
+                owners[more_triangles.ravel()] = np.repeat(parts[len(faces):], 3)
+                triangles = np.concatenate([triangles, np.asarray(more_triangles, np.int64)])
         texture = None
         if texture_path and texture_path.is_file():
             with Image.open(texture_path) as picture:
@@ -250,7 +291,7 @@ class TerrainMesh:
         plain = None
         if texture is not None and coarse is not None:
             plain = cls.software_mesh(c_vertices, c_faces, c_uv, c_normals, None, (low, high))
-        return cls(vertices, triangles.astype(np.uint32), normals, uv, texture, (low, high), fallback, plain)
+        return cls(vertices, triangles.astype(np.uint32), normals, uv, texture, (low, high), fallback, plain, owners)
 
     @staticmethod
     def software_mesh(vertices, faces, uv, normals, texture, height_range):
@@ -322,6 +363,20 @@ def area_outline(bounds, settings, grid, per_edge=48) -> np.ndarray | None:
 
 
 
+def read_layers(directory, layers: dict, pixels: int) -> dict:
+    masks = []
+    for name in layers["masks"]:
+        with Image.open(directory / name) as image:
+            mask = np.asarray(image)
+        if max(mask.shape[:2]) > pixels:
+            factor = pixels / max(mask.shape[:2])
+            mask = cv2.resize(mask, (max(1, round(mask.shape[1] * factor)), max(1, round(mask.shape[0] * factor))), interpolation=cv2.INTER_AREA)
+        masks.append(mask)
+    with Image.open(directory / layers["tint"]) as image:
+        tint = np.asarray(image.convert("RGBA"))
+    return {"keys": layers["keys"], "masks": masks, "tint": tint}
+
+
 def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
     meshes = []
     tiles = grid.get("tiles", [grid])
@@ -331,6 +386,14 @@ def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
     heights = heights[np.isfinite(heights)]
     height_range = (float(np.percentile(heights, 1)), float(np.percentile(heights, 99))) if len(heights) else None
     if all("mesh" in tile for tile in tiles):
+        # Generated ground: its masks share a memory budget, so that large terrains stay light.
+        materials, root = None, directory.parents[2] if len(directory.parents) > 2 else directory
+        pixels = int(np.clip(np.sqrt(300e6 / (8 * len(tiles))), 128, 1024))
+        if grid.get("materials"):
+            try:
+                materials = GroundMaterials.load(root, grid["materials"])
+            except OSError as error:
+                logging.warning("Ground materials unavailable, showing the baked texture: %s", error)
         for tile in tiles:
             samples = tile["array"]
             step = max(1, int(np.ceil(max(samples.shape) / 96)))
@@ -340,8 +403,12 @@ def load_terrain_meshes(directory, grid) -> list[TerrainMesh]:
                 image = tile.get("preview_texture") or tile.get("texture")
                 texture = directory / image if image else None
                 normals = arrays["normals"] if "normals" in arrays.files else None
-                meshes.append(TerrainMesh.create(arrays["vertices"], arrays["faces"], arrays["uv"], texture,
-                                                 coarse, normals, height_range))
+                extra = (arrays["triangles"], arrays["parts"]) if "parts" in arrays.files else (None, None)
+                mesh = TerrainMesh.create(arrays["vertices"], arrays["faces"], arrays["uv"], texture, coarse, normals, height_range, *extra)
+            if materials and tile.get("layers"):
+                mesh.layers = read_layers(directory, tile["layers"], pixels)
+                mesh.materials = materials
+            meshes.append(mesh)
         return meshes
     # Version 1 terrain stored Blender's preview as JSON.
     entries = json.loads((directory / "preview.json").read_text(encoding="utf-8"))

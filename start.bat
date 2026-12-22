@@ -45,13 +45,11 @@ call :find_blender
 if errorlevel 1 goto :missing_blender
 
 :check_dependencies
-rem Skip installation when the current manifest and installed packages still agree.
-fc.exe /b "pyproject.toml" ".venv\terrablender-pyproject.toml" >nul 2>&1
-if errorlevel 1 goto :install_dependencies
-"%TERRA_VENV_PYTHON%" -m pip --disable-pip-version-check check >nul 2>&1
-if errorlevel 1 goto :install_dependencies
-"%TERRA_VENV_PYTHON%" -c "from importlib.metadata import version; version('terrablender')" >nul 2>&1
-if not errorlevel 1 goto :launch
+rem Installs the Python packages with PyTorch for the graphics card and downloads the AI models. Does nothing when complete.
+"%TERRA_VENV_PYTHON%" "src\terrablender\first_start.py"
+if errorlevel 1 goto :failed
+
+:launch
 
 :install_dependencies
 echo Installing TerraBlender and its Python dependencies...

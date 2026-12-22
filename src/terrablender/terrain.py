@@ -370,7 +370,7 @@ def read_grid(directory: Path) -> dict:
             # Version 1 grids stored nested JSON lists.
             tile["array"] = np.array([[np.nan if value is None else value for value in row]
                                       for row in tile.pop("elevations")], dtype=np.float32)
-    return {"tiles": tiles, "directory": str(directory)}
+    return {"tiles": tiles, "directory": str(directory), "materials": grid.get("materials")}
 
 
 def load_grid(project: Project) -> dict | None:

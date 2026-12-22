@@ -21,8 +21,9 @@ from shapely.geometry import shape
 
 from . import detection
 from .facades import camera_for, measured_tilt
-from .game_terrain import chunk_photo, photo_sources, region_bounds
+from .game_terrain import region_bounds
 from .map_data import OBJECTS, densified, direction_tag, load_map, map_key, nearest_road
+from .orthophoto import chunk_photo, photo_sources
 from .placement import AUTO, active_plan, fraction
 from .project import Project, now
 from .providers import structure_of
@@ -819,7 +820,6 @@ def load_detectors(project, options, job_id, progress):
     with project.connect() as connection:
         connection.execute("UPDATE jobs SET device = ? WHERE id = ?", (label, job_id))
     cache = project.file("cache/models")
-    cache.mkdir(parents=True, exist_ok=True)
     result = []
     for name in names:
         progress(f"Loading {detection.DETECTORS[options['detector']]['name']} · {label}")

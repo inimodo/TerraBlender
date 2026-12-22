@@ -5,10 +5,9 @@ segments each box, so the outline follows the actual opening, and boxes that do 
 compact opening (statues in niches, signs, reflections) can be rejected by their fill. Both models
 are openly licensed (Apache 2.0) and run locally through PyTorch and Hugging Face Transformers, on a
 CUDA device when one is available and on the CPU otherwise. Model weights are downloaded once into
-the project's cache and reused afterwards, also without network access.
+the shared model folder and reused afterwards, also without network access.
 
-This module only depends on NumPy at import time: PyTorch and Transformers are optional and are
-loaded when a segmenter is first used.
+PyTorch and Transformers are loaded when a segmenter is first used.
 """
 
 from __future__ import annotations
@@ -20,6 +19,8 @@ from pathlib import Path
 
 import numpy as np
 
+from . import models
+
 DETECTOR = {"id": "IDEA-Research/grounding-dino-base", "name": "Grounding DINO (base)", "licence": "Apache-2.0"}
 REFINER = {"id": "facebook/sam2.1-hiera-small", "name": "SAM 2.1 (small)", "licence": "Apache-2.0"}
 PROMPT = "window. door."
@@ -29,8 +30,7 @@ TILE_PX = 800                   # the detector's native input size
 TILE_OVERLAP = 0.3
 DEVICES = {"auto": "Automatic · selected GPUs, else CPU", "cpu": "CPU only",
            "cuda:0": "GPU 0", "cuda:1": "GPU 1"}
-INSTALL_HINT = ("Install the optional AI packages: pip install \"terrablender[ai]\" "
-                "(for NVIDIA GPUs, install PyTorch with CUDA from pytorch.org first).")
+INSTALL_HINT = "Run start.bat again to complete the setup."
 
 
 class Unavailable(RuntimeError):
@@ -133,12 +133,13 @@ def group_free(kept: list[Candidate]) -> list[Candidate]:
 
 
 def load_model(processor_class, model_class, model_id, cache_dir, device, progress):
-    """Processor and model from the project's cache; downloaded once when missing."""
+    """Processor and model from the shared model folder; downloaded once when missing."""
+    cache_dir = models.folder(model_id, cache_dir)
     try:
         processor = processor_class.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
         model = model_class.from_pretrained(model_id, cache_dir=cache_dir, local_files_only=True)
     except OSError:
-        progress(f"Downloading {model_id} into the project cache (first use)")
+        progress(f"Downloading {model_id} (first use)")
         try:
             processor = processor_class.from_pretrained(model_id, cache_dir=cache_dir)
             model = model_class.from_pretrained(model_id, cache_dir=cache_dir)

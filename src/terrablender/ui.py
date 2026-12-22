@@ -258,6 +258,7 @@ class MainWindow(QMainWindow):
         self.terrain_panel.generate_requested.connect(lambda options: self.enqueue("generate_terrain", {"options": options}))
         self.terrain_panel.options_changed.connect(self.save_terrain_options)
         self.terrain_panel.scale_changed.connect(self.save_scale)
+        self.terrain_panel.material_changed.connect(self.change_ground_material)
         self.library_panel = LibraryPanel()
         self.library_panel.asset_requested.connect(lambda payload: self.enqueue("library_asset", payload))
         self.library_panel.edit_requested.connect(self.edit_in_blender)
@@ -895,12 +896,23 @@ class MainWindow(QMainWindow):
             if self.project.state("game_terrain") or self.project.state("scene"):
                 self.request_sync()
 
+    def change_ground_material(self, key, own):
+        """Save how one ground material is made and update the terrain; only this material is created again."""
+        def change(settings):
+            chosen = {**settings.get("ground_materials", {}), key: own}
+            settings["ground_materials"] = {name: value for name, value in chosen.items() if value}
+        if self.project:
+            self.guarded(lambda: self.project.mutate_settings(change))
+            self.enqueue("generate_terrain", {"options": self.terrain_panel.values()})
+            self.update_terrain_panel()
+
     def update_terrain_panel(self):
         record = self.project.state("game_terrain")
         options = terrain_options(self.project)
         outdated = bool(record and record.get("signature") and record["signature"] != signature(self.project, options))
         self.terrain_panel.set_context(self.project.settings(), self.scene.terrain_tiles if self.scene else [], record, outdated,
                                        map_key(self.project) is not None)
+        self.terrain_panel.set_materials(self.project)
 
     def edit_in_blender(self, asset):
         blender = find_blender()

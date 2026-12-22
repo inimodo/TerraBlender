@@ -104,6 +104,105 @@ void main() {
 }
 """
 
+# The generated ground: the rule of ground_layers.blend_weights, evaluated per pixel with the original materials.
+GROUND_VERTEX = "#version 330\n" + CAMERA + """
+in vec3 position, normal;
+in vec2 uv;
+in float part;
+out vec3 v_normal, v_position;
+out vec2 v_uv;
+flat out int v_part;
+void main() {
+    gl_Position = project(position);
+    // Rails and markings lie on the ground; a small bias keeps them visible from far away.
+    if (part > 1.5) gl_Position.z -= 0.0004 * gl_Position.w;
+    v_normal = normal;
+    v_position = position;
+    v_uv = uv;
+    v_part = int(part + 0.5);
+}
+"""
+
+GROUND_FRAGMENT = """#version 330
+in vec3 v_normal, v_position;
+in vec2 v_uv;
+flat in int v_part;
+uniform vec3 eye;
+uniform sampler2DArray colors, reliefs;
+uniform sampler2D mask0, mask1, tint;
+uniform int count, layer[8], kerb;
+uniform float tile_m[8];
+uniform bool natural[8];
+uniform float kerb_tile;
+out vec4 pixel;
+float hash(vec2 p) { return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+float noise(vec2 p) {
+    vec2 i = floor(p), f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(hash(i), hash(i + vec2(1, 0)), f.x), mix(hash(i + vec2(0, 1)), hash(i + vec2(1, 1)), f.x), f.y);
+}
+vec3 to_linear(vec3 c) { return pow(c, vec3(2.2)); }
+void main() {
+    vec3 n = normalize(v_normal);
+    vec3 base;
+    float shine = 0.0;
+    if (v_part == 0) {
+        vec4 m0 = texture(mask0, v_uv), m1 = texture(mask1, v_uv);
+        float weights[8] = float[8](m0.r, m0.g, m0.b, m0.a, m1.r, m1.g, m1.b, m1.a);
+        float score[8];
+        vec4 color[8], relief[8];
+        vec2 place = mod(v_position.xy, 1024.0);
+        vec2 dx = dFdx(v_position.xy), dy = dFdy(v_position.xy);
+        float patches = clamp((noise(v_position.xy * 0.35) - 0.44) * 8.0, 0.0, 1.0);
+        float top = -10.0;
+        for (int i = 0; i < count; i++) {
+            score[i] = -2.0;
+            if (weights[i] < 0.004) continue;
+            vec2 at = v_position.xy / tile_m[i];
+            vec2 gx = dx / tile_m[i], gy = dy / tile_m[i];
+            color[i] = textureGrad(colors, vec3(at.x, -at.y, layer[i]), vec2(gx.x, -gx.y), vec2(gy.x, -gy.y));
+            relief[i] = textureGrad(reliefs, vec3(at.x, -at.y, layer[i]), vec2(gx.x, -gx.y), vec2(gy.x, -gy.y));
+            if (natural[i] && patches > 0.0) {
+                at += vec2(0.37, 0.61);
+                color[i] = mix(color[i], textureGrad(colors, vec3(at.x, -at.y, layer[i]), vec2(gx.x, -gx.y), vec2(gy.x, -gy.y)), patches);
+                relief[i] = mix(relief[i], textureGrad(reliefs, vec3(at.x, -at.y, layer[i]), vec2(gx.x, -gx.y), vec2(gy.x, -gy.y)), patches);
+            }
+            score[i] = weights[i] + 0.35 * (color[i].a - 0.5) * min(1.0, weights[i] * 8.0);
+            top = max(top, score[i]);
+        }
+        base = vec3(0.0);
+        vec3 bump = vec3(0.0);
+        float total = 0.0, rough = 0.0;
+        for (int i = 0; i < count; i++) {
+            float share = max(score[i] - top + 0.18, 0.0);
+            if (share <= 0.0) continue;
+            base += to_linear(color[i].rgb) * share;
+            bump += (relief[i].rgb * 2.0 - 1.0) * share;
+            rough += relief[i].a * share;
+            total += share;
+        }
+        base = base / total * texture(tint, v_uv).rgb * 2.0;
+        bump = normalize(bump / total);
+        n = normalize(vec3(n.xy + bump.xy * 1.2, n.z * bump.z));
+        shine = 1.0 - rough / total;
+    } else if (v_part == 1) {
+        base = kerb >= 0 ? to_linear(texture(colors, vec3(v_uv.x / kerb_tile, -v_uv.y / kerb_tile, kerb)).rgb) : vec3(0.35, 0.34, 0.31);
+    } else if (v_part == 2) {
+        base = vec3(0.17, 0.13, 0.105); shine = 0.5;
+    } else if (v_part == 3) {
+        base = vec3(0.27, 0.245, 0.21);
+    } else {
+        base = vec3(0.66, 0.655, 0.62);
+    }
+    vec3 sun = normalize(vec3(-0.5, 0.5, 0.95));
+    float lambert = max(dot(n, sun), 0.0);
+    vec3 half_way = normalize(sun + normalize(eye - v_position));
+    float gloss = pow(max(dot(n, half_way), 0.0), 60.0) * smoothstep(0.35, 0.95, shine);
+    vec3 light = vec3(0.42, 0.45, 0.50) * (0.6 + 0.4 * n.z) + vec3(1.02, 0.97, 0.88) * lambert;
+    pixel = vec4(pow(clamp(base * light + gloss * 0.6, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}
+"""
+
 TEXTURED_VERTEX = "#version 330\n" + CAMERA + """
 in vec3 position, color;
 in vec2 uv;
@@ -256,12 +355,14 @@ class MeshRenderer:
         self.samples = 0
         self.identities = []
         self.scene = None
+        self.libraries = {}
         with self.ctx:
             self.device = self.ctx.info["GL_RENDERER"]
             self.max_texture = int(self.ctx.info.get("GL_MAX_TEXTURE_SIZE", 8192))
             self.max_samples = int(self.ctx.info.get("GL_MAX_SAMPLES", 0))
             self.flat = self.ctx.program(vertex_shader=FLAT_VERTEX, fragment_shader=FLAT_FRAGMENT)
             self.terrain = self.ctx.program(vertex_shader=TERRAIN_VERTEX, fragment_shader=TERRAIN_FRAGMENT)
+            self.ground = self.ctx.program(vertex_shader=GROUND_VERTEX, fragment_shader=GROUND_FRAGMENT)
             self.textured = self.ctx.program(vertex_shader=TEXTURED_VERTEX, fragment_shader=TEXTURED_FRAGMENT)
             self.picker = self.ctx.program(vertex_shader=PICK_VERTEX, fragment_shader=PICK_FRAGMENT)
             self.batch = self.ctx.program(vertex_shader=BATCH_VERTEX, fragment_shader=BATCH_FRAGMENT)
@@ -333,6 +434,13 @@ class MeshRenderer:
             texture = self.texture(mesh.texture) if mesh.texture is not None else None
             released = [vao, pick, buffer, indices] + ([texture] if texture else [])
             entry = {"vao": vao, "pick": pick, "texture": texture, "release": released}
+            if mesh.layers is not None:
+                parts = self.ctx.buffer(np.ascontiguousarray(mesh.parts, dtype="f4"))
+                ground = self.ctx.vertex_array(self.ground, [(buffer, "3f 3f 2f", "position", "normal", "uv"), (parts, "1f", "part")],
+                                               index_buffer=indices, index_element_size=4)
+                images = [self.texture(image) for image in (*mesh.layers["masks"], mesh.layers["tint"])]
+                entry.update(ground=ground, images=images)
+                released += [ground, parts, *images]
         else:
             buffer = self.ctx.buffer(np.ascontiguousarray(mesh.triangles, dtype="f4"))
             vao = self.ctx.simple_vertex_array(self.flat, buffer, "position", "color")
@@ -340,6 +448,46 @@ class MeshRenderer:
             entry = {"vao": vao, "pick": pick, "texture": None, "release": [vao, pick, buffer]}
         self.meshes[key] = mesh, entry
         return mesh, entry
+
+    def library(self, materials):
+        """The ground materials as two texture arrays, uploaded once for all chunks."""
+        key = id(materials)
+        if key not in self.libraries:
+            arrays = []
+            for images in (materials.colors, materials.reliefs):
+                count, height, width, _ = images.shape
+                array = self.ctx.texture_array((width, height, count), 4, np.ascontiguousarray(images).tobytes())
+                array.build_mipmaps()
+                array.filter = moderngl.LINEAR_MIPMAP_LINEAR, moderngl.LINEAR
+                array.repeat_x = array.repeat_y = True
+                try:
+                    array.anisotropy = 8.0
+                except Exception:
+                    pass
+                arrays.append(array)
+            self.libraries[key] = materials, arrays
+        return self.libraries[key][1]
+
+    def draw_ground(self, mesh, entry):
+        program, layers, materials = self.ground, mesh.layers, mesh.materials
+        for unit, array in enumerate(self.library(materials)):
+            array.use(unit)
+        program["colors"].value, program["reliefs"].value = 0, 1
+        masks, tint = entry["images"][:-1], entry["images"][-1]
+        for unit, (name, image) in enumerate((("mask0", masks[0]), ("mask1", masks[-1]), ("tint", tint)), 2):
+            image.use(unit)
+            program[name].value = unit
+        keys = layers["keys"][:8]
+        numbers = [materials.keys.index(key) for key in keys]
+        fill = [0] * (8 - len(keys))
+        program["count"].value = len(keys)
+        program["layer"].value = numbers + fill
+        program["tile_m"].value = [materials.tiles[i] for i in numbers] + [1.0] * len(fill)
+        program["natural"].value = [materials.natural[i] for i in numbers] + [False] * len(fill)
+        kerb = materials.keys.index("kerb") if "kerb" in materials.keys else -1
+        program["kerb"].value = kerb
+        program["kerb_tile"].value = materials.tiles[kerb] if kerb >= 0 else 1.0
+        entry["ground"].render()
 
     def texture(self, image):
         if max(image.shape[:2]) > self.max_texture:
@@ -365,6 +513,10 @@ class MeshRenderer:
             _, entry = self.meshes.pop(key)
             for resource in entry["release"]:
                 resource.release()
+        used = {id(mesh.materials) for mesh in meshes if getattr(mesh, "materials", None) is not None}
+        for key in self.libraries.keys() - used:
+            for array in self.libraries.pop(key)[1]:
+                array.release()
 
     def allocate(self, width, height):
         if self.size == (width, height):
@@ -417,7 +569,7 @@ class MeshRenderer:
             self.fbo.use()
             self.fbo.clear(0.0, 0.0, 0.0, 0.0)
             self.ctx.enable_only(moderngl.DEPTH_TEST)
-            for program in (self.flat, self.terrain, self.textured, self.batch, self.map, self.instanced):
+            for program in (self.flat, self.terrain, self.ground, self.textured, self.batch, self.map, self.instanced):
                 self.set_camera(program, camera, width, height)
             # Map features are translucent and drawn last, over everything they do not lie behind.
             for mesh in sorted(meshes, key=lambda mesh: mesh.kind == "map"):
@@ -444,6 +596,9 @@ class MeshRenderer:
                     entry["vao"].render()
                     continue
                 if getattr(mesh, "kind", "flat") == "terrain":
+                    if imagery and "ground" in entry:
+                        self.draw_ground(mesh, entry)
+                        continue
                     self.terrain["textured"].value = imagery and entry["texture"] is not None
                     self.terrain["height_range"].value = mesh.height_range
                     if entry["texture"]:

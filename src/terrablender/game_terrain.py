@@ -15,30 +15,33 @@ from pathlib import Path
 
 import cv2
 import numpy as np
-import rasterio
 import shapely
 from PIL import Image
 from pyproj import Transformer
-from rasterio.transform import from_bounds
-from rasterio.warp import Resampling, transform_bounds
 from shapely.geometry import shape
 
+from . import ground_layers, ground_materials, ground_mesh, street_ground
 from .geo import Region, WGS84, polygons
 from .heights import building_shift
 from .map_data import AREAS, densified, load_map, map_key, on_ground
+from .ground_layouts import MATERIALS
+from .ground import picture, plan_ground, understand
+from .orthophoto import chunk_photo, photo_sources
 from .project import Project, write_json
 from .providers import structure_of
-from .terrain import elevation_at, heights_at, load_grid, source_lists, warp_band
+from .terrain import elevation_at, heights_at, load_grid, source_lists
 
 SPACINGS = (0.5, 1.0, 2.0, 5.0, 10.0)
 CHUNKS = (64, 128, 256, 512, 1024)
 SMOOTHING = {"none": ("None · measured heights", 0.0), "light": ("Light · removes noise", 1.5),
              "medium": ("Medium", 3.5), "strong": ("Strong · soft hills", 8.0)}
 AREA_MODES = {"project": "Project area", "all": "All elevation data"}
-SURFACES = {"orthophoto": "Orthophoto", "map": "Painted from map data", "none": "Plain material"}
+SURFACES = {"ground": "AI ground materials", "orthophoto": "Orthophoto", "map": "Painted from map data", "none": "Plain material"}
 PADS = {"close": "Close gaps under walls", "flat": "Level the ground under buildings", "none": "Leave the ground as it is"}
 TERRAIN_DEFAULTS = {"area": "project", "spacing": 1.0, "chunk": 128, "smoothing": "light", "roads": True,
-                    "buildings": "close", "surface": "orthophoto", "texture_px": 1024}
+                    "buildings": "close", "surface": "ground", "texture_px": 1024, "kerbs": True, "material_px": 1024,
+                    "engine": "ai", "street_photos": True, "device": "auto"}
+ENGINES = {"ai": "AI models", "layout": "Computed (no AI)"}
 TEXTURE_SIZES = (512, 1024, 2048, 4096)
 MAX_VERTICES = 8_000_000
 MAX_CHUNKS = 1024
@@ -46,7 +49,8 @@ PREVIEW_PX = 512
 SCALE_RANGE = 0.01, 1000.0
 
 PAINT = {"ground": "#8b8672", "road": "#4b4d50", "path": "#a29a8b", "rail": "#6d6459", "parking": "#5d6064",
-         "plaza": "#b0a898", "green": "#6d8a4c", "forest": "#4d6b3c", "sport": "#8a9a55", "water": "#3f6d8c"}
+         "plaza": "#b0a898", "green": "#6d8a4c", "forest": "#4d6b3c", "sport": "#8a9a55", "water": "#3f6d8c",
+         "roadway": "#4b4d50"}
 
 
 def terrain_options(project: Project, changes: dict | None = None) -> dict:
@@ -55,9 +59,11 @@ def terrain_options(project: Project, changes: dict | None = None) -> dict:
     options["spacing"] = float(options["spacing"])
     options["chunk"] = int(options["chunk"])
     options["texture_px"] = int(options["texture_px"])
+    options["material_px"] = int(options["material_px"])
     if not 0.1 <= options["spacing"] <= 100 or not 8 <= options["chunk"] <= 8192:
         raise ValueError("Choose a sample spacing of 0.1 to 100 m and chunks of 8 to 8,192 m.")
-    for key, allowed in (("smoothing", SMOOTHING), ("area", AREA_MODES), ("surface", SURFACES), ("buildings", PADS)):
+    for key, allowed in (("smoothing", SMOOTHING), ("area", AREA_MODES), ("surface", SURFACES), ("buildings", PADS), ("engine", ENGINES),
+                         ("material_px", ground_materials.SIZES)):
         if options[key] not in allowed:
             raise ValueError(f"Unknown terrain option {options[key]!r}.")
     return options
@@ -333,59 +339,11 @@ def building_bases(project: Project, grid, bounds) -> list:
     return result
 
 
-def chunk_photo(sources, settings, bounds, limit: int):
-    """The orthophotos of one chunk, read from the original rasters at up to ``limit`` pixels."""
-    origin_x, origin_y, _ = settings["origin"]
-    west, south, east, north = bounds[0] + origin_x, bounds[1] + origin_y, bounds[2] + origin_x, bounds[3] + origin_y
-    usable = [item for item in sources if item[1][0] < east and item[1][2] > west and item[1][1] < north and item[1][3] > south]
-    if not usable:
-        return None
-    finest = min(item[2] for item in usable)
-    width = int(np.clip(round((east - west) / finest), 16, limit))
-    height = int(np.clip(round((north - south) / finest), 16, limit))
-    transform = from_bounds(west, south, east, north, width, height)
-    rgba = np.zeros((height, width, 4), np.uint8)
-    for path, _, _, stretch in usable:
-        with rasterio.open(path) as raster:
-            bands = [1, 2, 3] if raster.count >= 3 else [1, 1, 1]
-            resampling = Resampling.average if finest * limit < east - west else Resampling.bilinear
-            pixels = np.stack([warp_band(raster, band, width, height, transform, settings["crs"], resampling=resampling)
-                               for band in bands], axis=-1)
-        valid = np.isfinite(pixels).all(axis=-1)
-        if stretch:
-            pixels = (pixels - stretch[0]) * (255.0 / (stretch[1] - stretch[0]))
-        rgba[valid, :3] = np.clip(pixels[valid], 0, 255).astype(np.uint8)
-        rgba[valid, 3] = 255
-    return rgba if rgba[..., 3].any() else None
-
-
-def photo_sources(project: Project, settings: dict) -> list:
-    result = []
-    terrain = project.state("terrain") or {"sources": {}}
-    with project.connect() as connection:
-        for source_id in source_lists(terrain["sources"]).get("orthoimage", []):
-            row = connection.execute("SELECT path FROM sources WHERE id = ?", (source_id,)).fetchone()
-            if not row:
-                continue
-            path = project.file(row[0])
-            with rasterio.open(path) as raster:
-                bounds = transform_bounds(raster.crs, settings["crs"], *raster.bounds)
-                stretch = None
-                if raster.dtypes[0] != "uint8":
-                    # One contrast stretch per raster, so neighbouring chunks match.
-                    sample = raster.read(1, out_shape=(min(raster.height, 1024), min(raster.width, 1024)), masked=True)
-                    if sample.count():
-                        low, high = np.percentile(sample.compressed(), [2, 98])
-                        stretch = (float(low), float(high)) if high > low else None
-                result.append((path, bounds, max((bounds[2] - bounds[0]) / raster.width, 1e-6), stretch))
-    return result
-
-
 class Painter:
     """Ground colours drawn from OpenStreetMap areas and roads."""
 
     def __init__(self, data):
-        order = ("green", "forest", "sport", "parking", "plaza", "water")
+        order = ("green", "forest", "sport", "parking", "plaza", "water", "roadway")
         self.items = [(area["polygon"], PAINT[area["category"]]) for category in order for area in data.areas
                       if area["category"] == category]
         for category in ("path", "rail", "road"):
@@ -413,6 +371,32 @@ class Painter:
                          .astype(np.int32) for ring in (part.exterior, *part.interiors)]
                 cv2.fillPoly(image, rings, tuple(bytes.fromhex(color[1:])), lineType=cv2.LINE_AA, shift=4)
         return np.dstack([image, np.full((height, width), 255, np.uint8)])
+
+
+def ground_surface(project: Project, raw, data, bounds, options: dict, check_cancel, progress) -> dict:
+    """What the ground is made of and the materials for it: see ``ground``, ``street_ground`` and ``ground_materials``."""
+    seen = {"votes": {}, "patches": {}, "note": ""}
+    if options["street_photos"]:
+        progress("Looking at the pavement in the street photos")
+        seen = street_ground.look(project, raw, plan_ground(project, data, bounds), options, check_cancel, progress)
+    ground = understand(project, raw, data, bounds, {"device": options["device"]}, check_cancel, progress, seen["votes"])
+    ground.report["street_photos"] = seen["note"]
+    keys = [key for key in ground.report["materials"]]
+    if options["kerbs"] and ground.plan.kerbed is not None and "kerb" not in keys:
+        keys.append("kerb")
+    ground_materials.adopt_own_files(project, keys, progress)
+    known, wanted = ground_materials.materials(project), {}
+    for key in keys:
+        form = ground_materials.pattern(project, key, seen.get("forms", {}))
+        if key not in known or ground_materials.outdated(project, known[key], options, form):
+            photo = next((path for name in seen["patches"].get(key, []) if (path := street_ground.patch_file(project, name)).is_file()), None)
+            wanted[key] = {"color": ground.colors.get(key), "photo": photo, "form": form}
+    if wanted:
+        # Each finished set is stored right away, so a cancelled job does not paint the same materials again.
+        ground_materials.create(project, wanted, options, check_cancel, progress)
+        known = ground_materials.materials(project)
+    ground.report["created"] = sorted(wanted)
+    return {"ground": ground, "materials": {key: known[key] for key in keys if key in known}}
 
 
 def generate(project: Project, directory: Path, options: dict, check_cancel, progress) -> dict:
@@ -463,6 +447,24 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
     if filled:
         notes.append(f"{filled:.1%} of the area had no elevation data and was interpolated")
     normals = lattice.normals()
+    surface, streets, tracks, marks, marks_tree, maps = None, None, None, [], None, {}
+    if options["surface"] == "ground":
+        surface = ground_surface(project, raw, data, bounds, options, check_cancel, progress)
+        maps = {key: ground_materials.load_maps(project, record) for key, record in surface["materials"].items()}
+        street_plan = surface["ground"].plan
+        remarks = [surface["ground"].report.get("land_cover", {}).get("note")]
+        remarks += [item.get("note") and f"Computed materials instead of AI: {item['note']}" for item in surface["materials"].values()]
+        notes += list(dict.fromkeys(remark for remark in remarks if remark))
+        if "orthophoto" not in surface["ground"].report["sources"]:
+            notes.append("No orthophoto in the project: the ground follows the map data")
+    else:
+        street_plan = plan_ground(project, data, bounds)
+    if options["kerbs"]:
+        progress("Cutting kerbs into the terrain")
+        streets = ground_mesh.Streets.of(street_plan)
+        marks = ground_mesh.marking_shapes(data, street_plan, streets)
+        marks_tree = shapely.STRtree(marks) if marks else None
+        tracks = ground_mesh.Tracks(street_plan)
     photos = photo_sources(project, settings) if options["surface"] == "orthophoto" else []
     if options["surface"] == "orthophoto" and not photos:
         notes.append("No orthophoto in the project: plain material used")
@@ -474,10 +476,6 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
     nx, ny = plan["cells_x"], plan["cells_y"]
     count = plan["columns"] * plan["rows"]
     source = "Elevation raster, processed by the terrain tool" if tiles else "Flat plane (no elevation data)"
-    index = np.arange((nx + 1) * (ny + 1), dtype=np.int32).reshape(ny + 1, nx + 1)
-    faces = np.stack([index[:-1, :-1], index[1:, :-1], index[1:, 1:], index[:-1, 1:]], axis=-1).reshape(-1, 4)
-    uu, vv = np.meshgrid(np.linspace(0, 1, nx + 1), np.linspace(1, 0, ny + 1))
-    uv = np.stack([uu, vv], axis=-1).reshape(-1, 2).astype(np.float32)
     for row in range(plan["rows"]):
         for column in range(plan["columns"]):
             check_cancel()
@@ -490,11 +488,17 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
             name = f"chunk-{column:02d}-{row:02d}"
             folder = directory / name
             folder.mkdir(exist_ok=True)
-            xx, yy = np.meshgrid(xs, ys)
-            vertices = np.stack([xx, yy, heights], axis=-1).reshape(-1, 3).astype(np.float32)
+            builder = ground_mesh.Builder()
+            shaped = ground_mesh.Surface(xs, ys, heights, normals[window])
+            heights = ground_mesh.ground_faces(builder, xs, ys, shaped, streets)
+            if tracks:
+                top = ground_mesh.Surface(xs, ys, heights, normals[window])
+                tracks.build(builder, local, top.z)
+                ground_mesh.marking_faces(builder, marks, marks_tree, local, top.z)
             np.save(folder / "elevation.npy", heights)
-            np.savez(folder / "terrain.npz", vertices=vertices, faces=faces, uv=uv, normals=normals[window].reshape(-1, 3))
-            texture = chunk_photo(photos, settings, local, options["texture_px"]) if photos else \
+            np.savez(folder / "terrain.npz", **builder.arrays())
+            layers = ground_layers.chunk_layers(surface["ground"], local) if surface else None
+            texture = ground_layers.bake(layers, maps, local, options["texture_px"]) if layers else chunk_photo(photos, settings, local, options["texture_px"]) if photos else \
                 painter.paint(local, options["texture_px"]) if painter else None
             files = {}
             if texture is not None:
@@ -505,23 +509,37 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
                     small.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.Resampling.LANCZOS)
                     small.save(folder / "preview.png")
                     files["preview_texture"] = f"{name}/preview.png"
+            if layers:
+                files["layers"] = ground_layers.save_layers(folder, layers)
+                files["layers"].update(tint=f"{name}/tint.png", masks=[f"{name}/{mask}" for mask in files["layers"]["masks"]])
             grids.append({"bounds": local, "elevation": f"{name}/elevation.npy", "mesh": f"{name}/terrain.npz",
                           "sampling": "vertex", "has_elevation": True, "measured": bool(tiles),
                           "spacing": [plan["dx"], plan["dy"]], "texture": None, **files})
             chunks.append({"name": f"Terrain {column:02d}-{row:02d}" if count > 1 else "Terrain",
                            "mesh": str(folder / "terrain.npz"), "origin": [local[0], local[1], 0.0],
                            "texture": str(folder / "surface.png") if texture is not None else None,
+                           "bounds": local, "layers": {**files["layers"], "tint": str(directory / files["layers"]["tint"]),
+                                                       "masks": [str(directory / mask) for mask in files["layers"]["masks"]]}
+                           if layers else None,
                            "sources": source_lists((project.state("terrain") or {"sources": {}})["sources"]),
                            "spacing": [plan["dx"], plan["dy"]], "elevation_source": source})
-    write_json(directory / "grid.json", {"version": 2, "tiles": grids})
+    materials = {key: {"tile_m": record["tile_m"], "relief_m": record["relief_m"], "size": record["size"], "path": record["path"]}
+                 for key, record in surface["materials"].items()} if surface else {}
+    write_json(directory / "grid.json", {"version": 2, "tiles": grids, "materials": materials})
     low, high = float(lattice.heights.min()), float(lattice.heights.max())
     write_heightmap(directory, lattice, low, high)
     report = {"layout": describe_layout(plan), "chunks": count, "columns": plan["columns"], "rows": plan["rows"],
               "chunk_m": [plan["chunk_x"], plan["chunk_y"]], "spacing_m": [plan["dx"], plan["dy"]],
               "bounds": list(map(float, bounds)), "height_range": [low, high], "interpolated_share": filled,
-              "roads_levelled": roads, "buildings_fitted": buildings, "waters_levelled": waters, "notes": notes}
+              "roads_levelled": roads, "buildings_fitted": buildings, "waters_levelled": waters, "notes": notes,
+              "kerb_m": ground_mesh.KERB_M if streets else 0, "markings": len(marks)}
+    if surface:
+        report["ground"] = surface["ground"].report
+        report["materials"] = surface["materials"]
+        Image.fromarray(picture(surface["ground"])).save(directory / "ground.png")
     write_json(directory / "report.json", report)
-    return {"tiles": chunks, "report": report}
+    return {"tiles": chunks, "report": report, "materials": {key: {**item, "path": str(project.file(item["path"])), "label": MATERIALS[key].label,
+                                                                   "natural": MATERIALS[key].natural} for key, item in materials.items()}}
 
 
 def write_heightmap(directory: Path, lattice: Lattice, low: float, high: float) -> None:
@@ -540,9 +558,11 @@ def signature(project: Project, options: dict) -> str:
     terrain = project.state("terrain") or {}
     with project.connect() as connection:
         buildings = connection.execute("SELECT COUNT(*), COALESCE(MAX(rowid), 0) FROM buildings").fetchone()
-    parts = [options, source_lists(terrain.get("sources", {})), terrain.get("path"), settings.get("region")]
-    parts.append(map_key(project) if options["roads"] or options["surface"] == "map" else None)
+    parts = [{key: value for key, value in options.items() if key != "device"}, source_lists(terrain.get("sources", {})), terrain.get("path"), settings.get("region")]
+    parts.append(map_key(project) if options["roads"] or options["kerbs"] or options["surface"] in {"map", "ground"} else None)
     parts.append(list(buildings) if options["buildings"] != "none" else None)
+    if options["surface"] == "ground":
+        parts.append(settings.get("ground_materials"))
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()[:16]
 
 

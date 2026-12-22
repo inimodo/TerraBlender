@@ -16,7 +16,7 @@ from pathlib import Path
 
 from filelock import FileLock, Timeout
 
-from . import detection, game_terrain, generation, library, placement, placement_plan, scene_sync
+from . import detection, game_terrain, generation, library, placement, placement_plan, scene_sync, segmentation
 from .elevation_provider import download_elevation, ATTRIBUTION
 from .generation import Blender, Cancelled
 from .geo import Region, ensure_reference
@@ -372,6 +372,11 @@ class Worker:
                     directory = self.project.file(f"assets/terrain/{job_id}")
                     directory.mkdir(exist_ok=True)
                     signature = game_terrain.signature(self.project, options)
+                    if options["surface"] == "ground" and segmentation.installed()[0]:
+                        device = segmentation.resolve_device(options["device"], self.project.settings().get("cuda_devices", []))
+                        with self.project.connect() as connection:
+                            connection.execute("UPDATE jobs SET device = ? WHERE id = ?",
+                                               ("CPU" if device == "cpu" else f"GPU {device.split(':')[1]}", job_id))
                     geometry = game_terrain.generate(self.project, directory, options, check_cancel,
                                                      lambda message: self.job_progress(job_id, message))
                     self.job_progress(job_id, "Building the Blender terrain")

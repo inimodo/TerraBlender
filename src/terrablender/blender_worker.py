@@ -198,12 +198,180 @@ def build_asset(request):
     preview(collection.objects, directory / "preview.json")
 
 
-def grid_object(name, path, collection, material, origin=None):
+PLAIN = {"rail": ("Rail steel", "#6e6259", 0.45, 0.85), "sleeper": ("Concrete sleeper", "#8d877d", 0.9, 0.0),
+         "marking": ("Road marking", "#d6d5d0", 0.6, 0.0)}
+TERRAIN_PARTS = ("ground", "kerb", "rail", "sleeper", "marking")
+HEIGHT_SHARE, BLEND, TINT_RANGE = 0.35, 0.18, 2.0       # the rule of ground_layers.blend_weights
+
+
+class Nodes:
+    """Short notation for shader nodes."""
+
+    def __init__(self, material):
+        self.tree = material.node_tree
+        self.column = 0
+
+    def add(self, kind, **settings):
+        node = self.tree.nodes.new(kind)
+        node.location = (-1800 + 30 * (self.column % 40), 600 - 45 * self.column)
+        self.column += 1
+        for name, value in settings.items():
+            setattr(node, name, value)
+        return node
+
+    def put(self, socket, value):
+        if hasattr(value, "is_output"):
+            self.tree.links.new(value, socket)
+        else:
+            socket.default_value = value
+
+    def math(self, operation, a, b=0.0):
+        node = self.add("ShaderNodeMath", operation=operation)
+        self.put(node.inputs[0], a)
+        self.put(node.inputs[1], b)
+        return node.outputs[0]
+
+    def vector(self, operation, a, b=None, scale=None):
+        node = self.add("ShaderNodeVectorMath", operation=operation)
+        self.put(node.inputs[0], a)
+        if b is not None:
+            self.put(node.inputs[1], b)
+        if scale is not None:
+            self.put(node.inputs["Scale"], scale)
+        return node.outputs[0]
+
+    def image(self, path, data, vector=None, extension="REPEAT"):
+        node = self.add("ShaderNodeTexImage", extension=extension)
+        image = bpy.data.images.load(path, check_existing=True)
+        image.alpha_mode = "CHANNEL_PACKED"
+        image.colorspace_settings.name = "Non-Color" if data else "sRGB"
+        if not image.packed_file:
+            image.pack()
+        node.image = image
+        if vector is not None:
+            self.put(node.inputs["Vector"], vector)
+        return node.outputs["Color"], node.outputs["Alpha"]
+
+    def mapped(self, vector, scale, offset, turn=0.0):
+        node = self.add("ShaderNodeMapping")
+        self.put(node.inputs["Vector"], vector)
+        node.inputs["Location"].default_value = (*offset, 0)
+        node.inputs["Rotation"].default_value = (0, 0, turn)
+        node.inputs["Scale"].default_value = (*scale, 1)
+        return node.outputs[0]
+
+    def mix(self, factor, a, b):
+        return self.vector("ADD", self.vector("SCALE", a, scale=self.math("SUBTRACT", 1.0, factor)), self.vector("SCALE", b, scale=factor))
+
+
+def tile_images(entry):
+    return str(Path(entry["path"]) / "color_height.png"), str(Path(entry["path"]) / "normal_roughness.png")
+
+
+def finish_surface(nodes, material, color, normal, roughness):
+    """Connect colour (linear), encoded normal and roughness with the shader."""
+    shader = material.node_tree.nodes.get("Principled BSDF")
+    nodes.put(shader.inputs["Base Color"], color)
+    nodes.put(shader.inputs["Roughness"], roughness)
+    if normal is not None:
+        bump = nodes.add("ShaderNodeNormalMap", space="TANGENT")
+        bump.uv_map = "UVMap"
+        nodes.put(bump.inputs["Color"], normal)
+        nodes.put(shader.inputs["Normal"], bump.outputs[0])
+
+
+def ground_material(name, terrain, library):
+    """The chunk's materials, combined by its masks and the relief of each material."""
+    material = make_material(name, COLORS["terrain"], "terrain")
+    material["terrablender_layers"] = json.dumps(terrain["layers"]["keys"])
+    nodes, layers = Nodes(material), terrain["layers"]
+    west, south, east, north = terrain["bounds"]
+    uv = nodes.add("ShaderNodeUVMap", uv_map="UVMap").outputs[0]
+    weights = []
+    for number, path in enumerate(layers["masks"]):
+        color, alpha = nodes.image(path, True, uv, "EXTEND")
+        split = nodes.add("ShaderNodeSeparateColor")
+        nodes.put(split.inputs[0], color)
+        weights += [*split.outputs[:3], alpha]
+    noise = nodes.add("ShaderNodeTexNoise", noise_dimensions="2D")
+    nodes.put(noise.inputs["Vector"], nodes.mapped(uv, (east - west, north - south), (west, south)))
+    noise.inputs["Scale"].default_value = 0.35
+    noise.inputs["Detail"].default_value = 2.0
+    patch = nodes.math("MINIMUM", nodes.math("MAXIMUM", nodes.math("MULTIPLY", nodes.math("SUBTRACT", noise.outputs[0], 0.44), 8.0), 0.0), 1.0)
+    found = []
+    for key, weight in zip(layers["keys"], weights):
+        entry = library[key]
+        tile = entry["tile_m"]
+        place = nodes.mapped(uv, ((east - west) / tile, (north - south) / tile), (west / tile % 1, south / tile % 1))
+        color_file, normal_file = tile_images(entry)
+        color, height = nodes.image(color_file, False, place)
+        normal, rough = nodes.image(normal_file, True, place)
+        if entry.get("natural"):
+            # A second, shifted copy in irregular patches hides the repetition.
+            other = nodes.mapped(uv, ((east - west) / tile, (north - south) / tile), ((west / tile + 0.37) % 1, (south / tile + 0.61) % 1))
+            second, second_height = nodes.image(color_file, False, other)
+            second_normal, _ = nodes.image(normal_file, True, other)
+            color, normal = nodes.mix(patch, color, second), nodes.mix(patch, normal, second_normal)
+            height = nodes.math("ADD", nodes.math("MULTIPLY", height, nodes.math("SUBTRACT", 1.0, patch)), nodes.math("MULTIPLY", second_height, patch))
+        strength = nodes.math("MINIMUM", nodes.math("MULTIPLY", weight, 8.0), 1.0)
+        relief = nodes.math("MULTIPLY", nodes.math("MULTIPLY", nodes.math("SUBTRACT", height, 0.5), HEIGHT_SHARE), strength)
+        # Absent materials fall below every present one.
+        absent = nodes.math("LESS_THAN", weight, 0.004)
+        found.append((nodes.math("SUBTRACT", nodes.math("ADD", weight, relief), nodes.math("MULTIPLY", absent, 2.0)), color, normal, rough))
+    top = found[0][0]
+    for item in found[1:]:
+        top = nodes.math("MAXIMUM", top, item[0])
+    floor = nodes.math("SUBTRACT", top, BLEND)
+    shares = [nodes.math("MAXIMUM", nodes.math("SUBTRACT", item[0], floor), 0.0) for item in found]
+    total = shares[0]
+    for share in shares[1:]:
+        total = nodes.math("ADD", total, share)
+    color = normal = rough = None
+    for share, (_, own_color, own_normal, own_rough) in zip(shares, found):
+        part = nodes.math("DIVIDE", share, total)
+        values = nodes.vector("SCALE", own_color, scale=part), nodes.vector("SCALE", own_normal, scale=part), nodes.math("MULTIPLY", own_rough, part)
+        color = values[0] if color is None else nodes.vector("ADD", color, values[0])
+        normal = values[1] if normal is None else nodes.vector("ADD", normal, values[1])
+        rough = values[2] if rough is None else nodes.math("ADD", rough, values[2])
+    tint, _ = nodes.image(layers["tint"], True, uv, "EXTEND")
+    color = nodes.vector("MULTIPLY", color, nodes.vector("SCALE", tint, scale=TINT_RANGE))
+    finish_surface(nodes, material, color, normal, rough)
+    return material
+
+
+def part_material(part, library, shared):
+    """Kerbs, rails, sleepers and markings: one material each for the whole terrain."""
+    if part in shared:
+        return shared[part]
+    if part == "kerb" and "kerb" in library:
+        entry = library["kerb"]
+        material = make_material("Kerb stone", "#a29f99", "terrain")
+        nodes = Nodes(material)
+        uv = nodes.add("ShaderNodeUVMap", uv_map="UVMap").outputs[0]
+        place = nodes.mapped(uv, (1 / entry["tile_m"],) * 2, (0, 0))
+        color_file, normal_file = tile_images(entry)
+        color, _ = nodes.image(color_file, False, place)
+        _, rough = nodes.image(normal_file, True, place)
+        finish_surface(nodes, material, color, None, rough)
+    else:
+        label, color, rough, metal = PLAIN.get(part, ("Kerb stone", "#a29f99", 0.7, 0.0))
+        material = make_material(label, color, "terrain")
+        shader = material.node_tree.nodes.get("Principled BSDF")
+        shader.inputs["Roughness"].default_value = rough
+        shader.inputs["Metallic"].default_value = metal
+    shared[part] = material
+    return material
+
+
+def grid_object(name, path, collection, material, origin=None, other_materials=None):
     """Create a large terrain mesh from arrays without per-vertex Python loops."""
     import numpy as np
 
     with np.load(path, allow_pickle=False) as arrays:
         vertices, faces, uv = arrays["vertices"], arrays["faces"], arrays["uv"]
+        triangles = arrays["triangles"] if "triangles" in arrays.files else np.zeros((0, 3), np.int32)
+        parts = arrays["parts"] if "parts" in arrays.files else None
+        normals = arrays["normals"] if parts is not None else None
     if origin:
         # Chunks have their own origin (south-west corner), as game engines expect.
         vertices = vertices.astype(np.float64) - np.asarray(origin)
@@ -211,18 +379,30 @@ def grid_object(name, path, collection, material, origin=None):
     mesh.vertices.add(len(vertices))
     mesh.vertices.foreach_set("co", vertices.astype(np.float32).ravel())
     corners = faces.shape[1]
-    mesh.loops.add(faces.size)
-    mesh.loops.foreach_set("vertex_index", faces.astype(np.int32).ravel())
-    mesh.polygons.add(len(faces))
-    mesh.polygons.foreach_set("loop_start", np.arange(0, faces.size, corners, dtype=np.int32))
+    indices = np.concatenate([faces.ravel(), triangles.ravel()]).astype(np.int32)
+    mesh.loops.add(len(indices))
+    mesh.loops.foreach_set("vertex_index", indices)
+    mesh.polygons.add(len(faces) + len(triangles))
+    mesh.polygons.foreach_set("loop_start", np.concatenate([
+        np.arange(0, faces.size, corners, dtype=np.int32), faces.size + np.arange(0, triangles.size, 3, dtype=np.int32)]).astype(np.int32))
     mesh.update(calc_edges=True)
     layer = mesh.uv_layers.new(name="UVMap")
-    layer.data.foreach_set("uv", uv[faces.ravel()].astype(np.float32).ravel())
+    layer.data.foreach_set("uv", uv[indices].astype(np.float32).ravel())
     if mesh.validate():
         raise ValueError(f"Blender corrected invalid terrain geometry for {name}.")
     mesh.polygons.foreach_set("use_smooth", np.ones(len(mesh.polygons), dtype=bool))
     mesh.materials.append(material)
+    if parts is not None:
+        slots = np.zeros(len(TERRAIN_PARTS), np.int32)
+        for part in np.unique(parts):
+            if part:
+                slots[part] = len(mesh.materials)
+                mesh.materials.append(other_materials(TERRAIN_PARTS[part]))
+        mesh.polygons.foreach_set("material_index", slots[parts])
     mesh.update()
+    if normals is not None:
+        # The terrain's own normals: smooth across chunks and unaffected by kerbs.
+        mesh.normals_split_custom_set_from_vertices(normals.tolist())
     obj = bpy.data.objects.new(name, mesh)
     if origin:
         obj.location = origin
@@ -237,11 +417,18 @@ def build_terrain(request):
     scene.collection.children.link(collection)
     if request["geometry"].get("report"):
         collection["terrablender_report"] = json.dumps(request["geometry"]["report"], ensure_ascii=False)
+    library, shared = request["geometry"].get("materials") or {}, {}
+    if library:
+        collection["terrablender_ground_materials"] = json.dumps(library, ensure_ascii=False)
     for index, terrain in enumerate(request["geometry"]["tiles"]):
-        material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
+        if terrain.get("layers"):
+            material = ground_material(f"Ground {index + 1}", terrain, library)
+        else:
+            material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
         name = terrain.get("name") or ("Terrain" if index == 0 else f"Terrain {index + 1}")
         if "mesh" in terrain:
-            obj = grid_object(name, terrain["mesh"], collection, material, terrain.get("origin"))
+            obj = grid_object(name, terrain["mesh"], collection, material, terrain.get("origin"),
+                              lambda part: part_material(part, library, shared))
         else:
             obj = make_mesh(name, terrain, collection, {"terrain": material})
         obj["terrablender_elevation_source"] = terrain["elevation_source"]

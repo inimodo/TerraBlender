@@ -38,11 +38,11 @@ MATERIALS = {
                          "large cast concrete ground plates with thin expansion joints, faint stains",
                          options=(("size", 2.5), ("joint", 0.012), ("bond", 0.0))),
     "gravel": Material("Fine gravel", 2.0, "#a69a86", 0.95, 0.012, "stones",
-                       "compacted fine beige gravel path with tiny stones and dust", 0.25, True,
-                       (("size", 0.022), ("spread", 0.5))),
+                       "compacted fine beige gravel path, loose tiny grit and stone dust", 0.25, True,
+                       (("size", 0.02), ("layers", 1.8), ("floor", 0.95))),
     "ballast": Material("Track ballast", 2.0, "#857d74", 0.95, 0.05, "stones",
-                        "railway track ballast of coarse angular crushed grey-brown stones", 0.2, True,
-                        (("size", 0.055), ("spread", 0.35))),
+                        "railway track ballast, a loose heap of coarse angular crushed grey granite stones lying on top of each other, slightly rusty brown dust", 0.2, True,
+                        (("size", 0.055), ("layers", 5.0), ("floor", 0.7))),
     "sand": Material("Sand", 2.0, "#cdb78f", 0.97, 0.015, "ground", "fine light play sand with soft footprints and ripples", 0.3, True),
     "soil": Material("Bare soil", 2.5, "#7a6148", 0.97, 0.03, "ground", "dry bare brown earth with small stones and crumbs", 0.4, True),
     "grass": Material("Lawn", 2.0, "#5d7a37", 0.95, 0.035, "grass",
@@ -179,18 +179,36 @@ def layout_setts(rng, size, material):
 
 
 def layout_stones(rng, size, material):
+    """A heap of loose, broken stones: many small convex shapes lying on and partly under each other."""
     options = dict(material.options)
-    count = max(6, round(material.tile_m / options["size"]))
-    index, border, _ = cells(rng, size, count, 1.0)
-    step = size / count
-    count = int(index.max()) + 1
-    dome = np.clip(border / (0.32 * step), 0, 1) ** 0.6
-    level = rng.random(count).astype(np.float32)[index]
-    tone = shades(rng, count, 0.16 * options["spread"] / 0.4)[index]
-    warm = (rng.standard_normal(count) * 0.025).astype(np.float32)[index]
-    height = 0.05 + dome * (0.45 + 0.45 * level) + 0.03 * noise(rng, size, 80, 400)
-    tint = tone * (0.45 + 0.55 * dome) + 0.05 * noise(rng, size, 80, 400) + 0.05 * noise(rng, size, 2, 10)
-    return height, np.stack([tint * (1 + warm), tint, tint * (1 - warm)], axis=-1), np.zeros((size, size), np.float32)
+    scale = size / material.tile_m
+    count = int(options["layers"] * (material.tile_m / options["size"]) ** 2)
+    radius = np.clip(options["size"] / 2 * scale * np.exp(rng.normal(0, 0.28, count)), 1.6, size / 6)
+    height = np.zeros((size, size), np.float32)
+    tone = np.full((size, size), options["floor"], np.float32) + 0.05 * noise(rng, size, 40, 300)
+    warm = np.zeros((size, size), np.float32)
+    shade, tint = shades(rng, count, 0.10), rng.standard_normal(count) * 0.015
+    centres, level = rng.random((count, 2)) * size, rng.random(count) * 0.5
+    for i in np.argsort(level):
+        reach = int(np.ceil(radius[i] * 1.5)) + 1
+        cy, cx = centres[i]
+        rows, columns = np.arange(int(cy) - reach, int(cy) + reach + 1), np.arange(int(cx) - reach, int(cx) + reach + 1)
+        y, x = (rows - cy)[:, None], (columns - cx)[None]
+        sides = rng.integers(5, 9)
+        angles = np.sort(rng.random(sides)) * 0.5 + np.arange(sides) * 2 * np.pi / sides + rng.random() * 6.28
+        offsets = radius[i] * rng.uniform(0.75, 1.15, sides)
+        # The distance to the closest edge gives broken, flat-topped stones with bevelled sides.
+        inside = np.min([offsets[k] - x * np.cos(angles[k]) - y * np.sin(angles[k]) for k in range(sides)], axis=0) / radius[i]
+        lean = (x * rng.normal(0, 0.16) + y * rng.normal(0, 0.16)) / radius[i]
+        top = level[i] + np.minimum(inside * 1.4, 0.42 + lean) * (0.35 + 0.5 * radius[i] / radius.max())
+        window = np.ix_(rows % size, columns % size)
+        above = (inside > 0) & (top > height[window])
+        for image, value in ((height, top), (tone, np.full_like(top, shade[i] + 0.12 * lean)), (warm, np.full_like(top, tint[i]))):
+            image[window] = np.where(above, value, image[window])
+    grain = noise(rng, size, 60, 300)
+    hollow = np.clip((blur(height, radius.mean() * 0.8) - height) * 1.1, 0, 0.32)
+    level = tone + 0.03 * grain - hollow
+    return height + 0.012 * grain, np.dstack([level + warm, level, level - warm]), 0.05 * hollow
 
 
 def layout_ground(rng, size, material):

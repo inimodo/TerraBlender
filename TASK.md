@@ -8,12 +8,14 @@ Generate a detailed, game-ready 3D recreation of any selected town or geographic
 
 TerraBlender is a world-creation tool. Input data (elevation, orthophotos, buildings, OpenStreetMap, street photos) is collected and shown raw in the source view. The user then creates the world step by step, and only generated results appear in the output view:
 
-1. **Terrain tool:** game-ready terrain from the available data, and the 1:X game scale (Größenverhältnis) for the whole output.
+1. **Terrain tool:** game-ready terrain from the available data, and the 1:X game scale (Größenverhältnis) for the whole output. The ground is generated, not photographed: orthophoto, OpenStreetMap, CityGML, elevation and street photos are combined into a raster of materials, local AI models create seamless PBR materials for it, and kerbs, rails and markings are geometry.
 2. **Building tool:** houses, bridges and other large CityGML structures (Texture2LoD3 pipeline).
 3. **Asset library:** the user's own small and movable objects (cars, trash cans, poles, traffic lights, trees), saved per project.
 4. **Asset placement:** selectable placement plans compiled from orthophotos, street photos and OpenStreetMap. Plans and assets can be updated at any time and the output follows.
 
 `output/city.blend` is never exported by hand: every change updates it in the background. Every tool reports its progress in the Jobs panel.
+
+All setup happens in `start.bat`: Python, Blender, packages and AI models. No extra scripts. AI model weights are shared by all projects in one folder (about 27 GB); everything else stays in the project directory.
 
 ## Core application
 
@@ -95,7 +97,8 @@ Use provider adapters, caching, rate limits and coverage checks. Support finishe
   - 2026-12-21: Balconies from AI segmentation: slab and railing geometry with photographed fronts, balcony doors, projection as a labelled setting; scale-consistency check skips misprojected façades. Open: façade projection quality for 360° helmet-camera sequences (Nordbahnviertel test).
 - [ ] **M6 — Game detail:** Local AI segmentation, window/door/balcony geometry, PBR materials, roof textures, missing-detail completion, LODs and collision meshes.
 - [ ] **M7 — City scale:** Roads, vegetation, street furniture, geographic tiles, multi-GPU scheduling, recovery and large-area performance.
-  - 2026-12-22: Map data in the source view, terrain tool with chunks, heightmap and game scale, asset library (templates, 3D files, Blender editing, Shap-E), placement plans (OpenStreetMap, street photos and orthophoto with Grounding DINO, labelled estimates), bridges and other CityGML structures, automatic incremental `city.blend`. Open: road and kerb geometry, LODs and collision for assets, traffic sign types, validation of detections on more areas and on CUDA devices.
+  - 2026-12-22: Map data in the source view, terrain tool with chunks, heightmap and game scale, asset library (templates, 3D files, Blender editing, Shap-E), placement plans (OpenStreetMap, street photos and orthophoto with Grounding DINO, labelled estimates), bridges and other CityGML structures, automatic incremental `city.blend`. Open: LODs and collision for assets, traffic sign types, validation of detections on more areas and on CUDA devices.
+  - 2026-12-22: AI ground: material raster from all sources with evidence per cell, generated PBR materials, layered terrain material in Blender and the output view, kerbs, ramps, rails and markings. Open: run on CUDA devices.
 - [ ] **M8 — Release:** Test Blender output and Unity interchange, document install/setup, providers, limitations and project portability.
 
 ## Acceptance criteria

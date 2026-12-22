@@ -50,17 +50,6 @@ rem Installs the Python packages with PyTorch for the graphics card and download
 if errorlevel 1 goto :failed
 
 :launch
-
-:install_dependencies
-echo Installing TerraBlender and its Python dependencies...
-"%TERRA_VENV_PYTHON%" -m pip --disable-pip-version-check install --no-input --editable .
-if errorlevel 1 goto :failed
-"%TERRA_VENV_PYTHON%" -m pip --disable-pip-version-check check
-if errorlevel 1 goto :failed
-copy /y "pyproject.toml" ".venv\terrablender-pyproject.toml" >nul
-if errorlevel 1 goto :failed
-
-:launch
 call :create_shortcut
 rem Set TERRABLENDER_CONSOLE=1 to keep the console attached for troubleshooting.
 if "%TERRABLENDER_CONSOLE%"=="1" goto :launch_console

@@ -1,8 +1,10 @@
 """The generated ground: recognition, materials, street geometry, layers, setup."""
 
 import json
+import re
 import sys
 from collections import Counter
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -375,6 +377,19 @@ def test_setup_chooses_pytorch_and_finishes_once(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(first_start, "pip", lambda *arguments: False)
     versions.pop("scipy")
     assert not first_start.install_packages(["RTX 5080, 16 GB"], 13.0)
+
+
+def test_start_script_is_complete():
+    root = Path(first_start.__file__).parents[2]
+    data = (root / "start.bat").read_bytes()
+    assert data.count(b"\n") == data.count(b"\r\n")
+    lines = [line.strip() for line in data.decode("ascii").splitlines()]
+    labels = [line[1:] for line in lines if line.startswith(":")]
+    assert len(labels) == len(set(labels))
+    used = {match.group(1) for line in lines for match in re.finditer(r"(?:goto|call) :(\w+)", line)}
+    assert used <= set(labels) and set(labels) - used <= {"check_dependencies", "launch"}      # reached by falling through
+    assert sum("first_start.py" in line for line in lines) == 1 and not any("pip" in line.split() for line in lines)
+    assert not list((root / "scripts").glob("*.bat"))
 
 
 def test_setup_downloads_all_models_and_survives_failures(tmp_path, monkeypatch, capsys):

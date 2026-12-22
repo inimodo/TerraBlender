@@ -13,7 +13,20 @@ TerraBlender is a Python desktop application for turning geographic building and
 
 ### Windows
 
-Double-click `start.bat` in the complete TerraBlender folder. It uses Windows Package Manager (`winget`) to install Python 3.14 and Blender when compatible installations are missing. It installs the Python dependencies into `.venv` and opens TerraBlender. The first run needs internet access and Windows may ask for permission to install Blender. Later launches reuse the environment when the dependencies are current.
+Double-click `start.bat` in the complete TerraBlender folder. That is the whole setup; there are no other scripts to run. The first start:
+
+1. installs Python 3.14 and Blender with Windows Package Manager (`winget`) if no compatible version is found;
+2. installs the Python packages into `.venv`, with the PyTorch build that matches your NVIDIA driver, or the CPU build without one;
+3. downloads the AI models, about 27 GB, into the `models` folder;
+4. opens TerraBlender.
+
+The first start needs internet access and about 45 GB of free disk space, and Windows may ask for permission to install Blender. Later starts skip everything that is complete. An interrupted model download resumes. If a model cannot be downloaded, TerraBlender still opens, uses its simpler methods and says so in the results; the next start tries again.
+
+| Variable, set before `start.bat` | Effect |
+|---|---|
+| `TERRABLENDER_MODELS` | Another folder for the AI models, for example on a larger drive |
+| `TERRABLENDER_SKIP_MODELS=1` | Starts without downloading models |
+| `TERRABLENDER_TORCH_INDEX` | Another PyTorch package index |
 
 On Windows 11 the first launch adds **TerraBlender** to the Start menu with its own icon. The application runs without a console window, uses a dark title bar and groups under its own taskbar icon. It renders the 3D views at the display's scale factor. Background jobs and Blender also run without console windows. Unexpected errors open a dialog and are written to `%LOCALAPPDATA%\TerraBlender\terrablender.log`. Set `TERRABLENDER_CONSOLE=1` before running `start.bat` to keep the console attached for troubleshooting. TerraBlender finds Blender in `TERRABLENDER_BLENDER`, on `PATH`, or under `Program Files\Blender Foundation`.
 
@@ -29,8 +42,11 @@ Use Python 3.11 or later and Blender 4.3 or later. Make `blender` available on `
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install -e '.[test]'
+python src/terrablender/first_start.py
 terrablender
 ```
+
+`first_start.py` does the same setup as on Windows: it chooses the PyTorch build and downloads the AI models.
 
 To reopen a specific project, run `terrablender /path/to/project`.
 
@@ -89,7 +105,26 @@ Open **Terrain** (Ctrl+1), choose the settings and select **Generate terrain**. 
 | Chunk size | Side length of one terrain piece |
 | Under buildings | Closes gaps under walls, levels the ground, or leaves it as it is |
 | Level roads | Makes roads flat across their width (needs OpenStreetMap map data) |
-| Texture, per chunk | Orthophoto, colours painted from the map data, or a plain material |
+| Texture | AI ground materials (default), the orthophoto itself, colours painted from the map data, or a plain material |
+| Kerbs | Lowers mapped roads by 12 cm between kerb stones |
+| Street photos | Uses street photos to recognise the pavement |
+| Created by | AI models, or computed patterns without AI |
+| Detail | Pixels per material tile |
+| Compute | GPU or CPU for the AI models |
+| Baked | Size of the picture per chunk for engines without layered materials |
+
+#### AI ground materials
+
+The orthophoto is evidence for what the ground is, not its texture. Generation has four steps:
+
+1. **Recognise.** The area is divided into a raster of small cells. An aerial land cover model (FLAIR-HUB) reads the orthophoto: lawn, bare soil, pavement, trees, roofs and more. OpenStreetMap adds roads, paths, tracks, squares, sports fields and `surface` tags; CityGML adds building outlines; the elevation model adds steepness. A second model (SigLIP 2) names the pavement in street photos that were straightened into views from above. Each cell gets one of 17 materials. Ground hidden under trees, cars and shadows is concluded from its surroundings.
+2. **Create materials.** For each material the area needs, TerraBlender computes a pattern in true size, for example 20 cm paving blocks. FLUX.2 klein paints it photorealistically, Marigold reads its relief, and the result becomes a seamless tile with colour, normal, roughness and height maps. Average colours come from the orthophoto of your area.
+3. **Build the model.** Kerb stones, ramps at crossings and paths, rails and sleepers, zebra crossings and lane lines are real geometry.
+4. **Combine.** Each chunk holds masks of its materials and a soft tint from the orthophoto. Materials interlock by height, so grass grows out of joints. Blender and the output view use the same rule.
+
+The panel lists the materials with thumbnails, the area each covers and how the ground is known: **seen** in photos, **mapped**, or **concluded**. For each material you can create another variant, describe it in your own words, choose the paving pattern, or use your own texture files (for example a CC0 material set with colour, normal, roughness and displacement). Finished materials are reused, and earlier versions are kept in `assets/materials`.
+
+Positions come from the data. Kerb height, rail profile, sleeper spacing and marking patterns are usual dimensions, not measurements, and the paint and stones of a material are generated, not photographed.
 
 Gaps in the elevation data are interpolated, and the report states their share. The terrain folder also holds `heightmap.png` (16 bit) and `heightmap.json` for engines that build terrain from a heightmap. The panel says when newer data or settings are waiting.
 
@@ -101,7 +136,7 @@ Open **Assets** (Ctrl+3). **Add starter set** creates 23 simple objects. **New a
 
 - **From a template:** 20 shapes, such as cars, lamps, trees, benches and signs, with adjustable sizes and colours and a live preview.
 - **From a 3D file:** GLB, glTF, FBX, OBJ, STL, PLY or BLEND.
-- **With AI from words or a photo:** [Shap-E](https://huggingface.co/openai/shap-e) (MIT licence) runs on your computer. Its shapes are coarse, so use it for small objects and drafts. The first use downloads about 1.8 GB for words and 2.1 GB for photos. Models from other generators can be added as 3D files.
+- **With AI from words or a photo:** [Shap-E](https://huggingface.co/openai/shap-e) (MIT licence) runs on your computer. Its shapes are coarse, so use it for small objects and drafts. Models from other generators can be added as 3D files.
 
 **Blender** opens the selected asset for editing. Each time you save there, the library and all placed copies are updated. Every asset has a kind, which decides where placement plans use it. Assets are stored in `assets/library`; earlier versions are kept.
 
@@ -226,13 +261,7 @@ Both then apply the same rules: plausible metric window and door sizes, a minimu
 | Balconies | None, Detect with AI segmentation | Adds balcony slabs and railings. |
 | Projection | 0.3 (railing only), 0.8, 1.2, 1.6, 2 m | How far balconies project from the wall: assumed, not measured. |
 
-**Install the AI models.** Install the optional packages once:
-
-```bash
-pip install "terrablender[ai]"
-```
-
-For NVIDIA GPUs, first install PyTorch with CUDA as shown on [pytorch.org](https://pytorch.org/get-started/locally/). On Windows, run `scripts\install_ai.bat` after the first start instead: it installs PyTorch with CUDA (or the CPU build without an NVIDIA driver) and the AI packages into TerraBlender's environment. The same packages run the asset placement and Shap-E. The first AI generation downloads about 1.1 GB of model weights into the project's `cache/models` folder; later generations reuse them, also offline. On the CPU, a façade takes about 10 seconds. A CUDA GPU runs the models in half precision and should be many times faster, but this has not been measured on GPU hardware yet. Each GPU loads the models once and serves one façade at a time. If the packages or models are missing, generation uses image analysis instead and says so in the summary and the report.
+The AI packages and models come with the setup (see [AI models](#ai-models)). On the CPU, a façade takes about 10 seconds. A CUDA GPU runs the models in half precision and should be many times faster, but this has not been measured on GPU hardware yet. Each GPU loads the models once and serves one façade at a time. If the packages or models are missing, generation uses image analysis instead and says so in the summary and the report.
 
 Openings are **estimates, not measurements**. `generation/<building>/openings.json` lists every opening with its façade, kind, position, size, score and contrast. For AI segmentation it also names the models, their licences, the device, the number of proposals and why proposals were rejected. The Blender object carries the summary in its `terrablender_openings` property, and the building's properties show the models and device. When openings are cut, procedural façade details are skipped for that building.
 
@@ -247,6 +276,22 @@ Balconies on one floor that touch are joined; floors and edges are aligned acros
 A street photograph shows a balcony's width and height but not how far it projects, so the projection comes from the **Projection** setting (0.3 m, railing only, to 2 m; default 1.2 m). `openings.json` lists every balcony with its position, the assumed depth and `"depth_source": "setting (not measured)"`, and the summary says "assumed". Recessed balconies (loggias) are built as projecting balconies.
 
 Limits: openings are rectangles, so arched and Gothic windows taller than 3.8 m are skipped rather than cut as boxes. Windows at the edge of a photograph, behind trees or vehicles, and shop fronts are often missed. 
+
+### AI models
+
+All models run on your computer; no data is sent to a service. They are kept once for all projects, in `models` inside the TerraBlender folder.
+
+| Model | Used for | Licence | Download |
+|---|---|---|---|
+| [FLAIR-HUB land cover](https://huggingface.co/IGNF/FLAIR-HUB_LC-A_RGB_swinbase-upernet) | Terrain: recognises the ground in orthophotos | Etalab-2.0 | 0.4 GB |
+| [SigLIP 2](https://huggingface.co/google/siglip2-base-patch16-256) | Terrain: names the pavement seen in street photos | Apache-2.0 | 1.5 GB |
+| [FLUX.2 klein 4B](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) | Terrain: creates the ground materials | Apache-2.0 | 16 GB |
+| [Marigold normals](https://huggingface.co/prs-eth/marigold-normals-v1-1) | Terrain: relief of the ground materials | OpenRAIL++-M | 2.6 GB |
+| [Grounding DINO base](https://huggingface.co/IDEA-Research/grounding-dino-base) | Façades and placement: finds windows, doors and street objects | Apache-2.0 | 0.9 GB |
+| [MM Grounding DINO large](https://huggingface.co/openmmlab-community/mm_grounding_dino_large_all) | Placement: the thorough detector | Apache-2.0 | 1.4 GB |
+| [SAM 2.1 small](https://huggingface.co/facebook/sam2.1-hiera-small) | Outlines of detected objects | Apache-2.0 | 0.2 GB |
+| [Shap-E (text)](https://huggingface.co/openai/shap-e) | Assets from words | MIT | 1.8 GB |
+| [Shap-E (photo)](https://huggingface.co/openai/shap-e-img2img) | Assets from a photo | MIT | 2.1 GB |
 
 ### Large projects
 

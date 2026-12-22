@@ -1,7 +1,7 @@
 """The local AI models TerraBlender uses, and the folder they are kept in.
 
-``start.bat`` downloads all of them once. They are shared by every project, because together they take more than
-30 GB. Weights that an earlier version downloaded into a project are used from there. This module only needs the
+``start.bat`` downloads all of them once. They are shared by every project, because together they take about
+27 GB. Weights that an earlier version downloaded into a project are used from there. This module only needs the
 standard library, so the setup can read it before anything is installed.
 """
 

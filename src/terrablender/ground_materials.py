@@ -30,7 +30,7 @@ SIZES = {1024: "High · 1,024 px", 2048: "Very high · 2,048 px (16 GB GPU)"}
 STEPS = 4
 FILES = ("color_height.png", "normal_roughness.png", "thumb.jpg", "material.json")
 # Materials whose elements stay exactly where the drawing puts them; their relief is taken from it as well.
-BUILT = {"slabs", "setts", "stones", "kerb"}
+BUILT = {"slabs", "setts", "kerb"}
 
 
 def ready() -> tuple[bool, str]:

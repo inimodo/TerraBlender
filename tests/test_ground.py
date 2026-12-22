@@ -75,7 +75,7 @@ def test_pictures_become_seamless_materials():
 def test_heights_follow_from_normals():
     size = 128
     x = np.arange(size) / size * 2 * np.pi
-    height = np.sin(4 * x)[None] * np.sin(5 * x)[:, None]
+    height = np.sin(12 * x)[None] * np.sin(9 * x)[:, None]
     slope_y, slope_x = np.gradient(np.pad(height, 1, mode="wrap"))
     normal = np.dstack([-slope_x[1:-1, 1:-1], slope_y[1:-1, 1:-1], np.ones((size, size))])
     normal /= np.linalg.norm(normal, axis=2, keepdims=True)

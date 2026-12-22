@@ -117,14 +117,20 @@ def finish_color(image: np.ndarray, target: np.ndarray, natural: bool) -> np.nda
     # Hue differences between stones are kept but calmed; image models exaggerate them.
     gray = values.mean(axis=2, keepdims=True)
     mean = values.mean(axis=(0, 1)) / values.mean()
+    # Rusty or mossy areas of a stony ground stand out like stains, so they come closer to the mean hue.
+    hue = blur((values / np.maximum(gray, 1e-3)).astype(np.float32), image.shape[0] / 40)
+    values = values * (mean / np.maximum(hue, 1e-3)) ** 0.75
+    gray = values.mean(axis=2, keepdims=True)
     values = gray * (mean + (values / np.maximum(gray, 1e-4) - mean) * (0.75 if natural else 0.45))
     values *= target / np.maximum(values.mean(axis=(0, 1)), 1e-4)
     # Bright spots are compressed so that a dark target colour keeps its contrast without clipping.
     return to_srgb(np.clip(values, 0.004, 0.9))
 
 
-def height_from_normals(normal: np.ndarray) -> np.ndarray:
-    """The periodic surface whose slopes fit the normals best (Frankot and Chellappa), as 0–1."""
+def height_from_normals(normal: np.ndarray, waves: float = 2.5) -> np.ndarray:
+    """The periodic surface whose slopes fit the normals best (Frankot and Chellappa), as 0–1.
+
+    Waves of which fewer than about ``waves`` fit into the picture are left out: they are errors of the estimate."""
     size = normal.shape[0]
     z = np.maximum(normal[..., 2], 0.25)
     p, q = -normal[..., 0] / z, normal[..., 1] / z           # slopes along columns and rows
@@ -133,8 +139,7 @@ def height_from_normals(normal: np.ndarray) -> np.ndarray:
     square = np.abs(fx) ** 2 + np.abs(fy) ** 2
     square[0, 0] = 1
     spectrum = (np.conj(fx) * np.fft.rfft2(p) + np.conj(fy) * np.fft.rfft2(q)) / square
-    # Very long waves are errors of the estimate, not relief.
-    spectrum *= 1 - np.exp(-square / (2 * (2 * np.pi * 2.5 / size) ** 2))
+    spectrum *= 1 - np.exp(-square / (2 * (2 * np.pi * waves / size) ** 2))
     height = np.fft.irfft2(spectrum, s=(size, size))
     low, high = np.percentile(height, [0.5, 99.5])
     return np.clip((height - low) / max(high - low, 1e-9), 0, 1).astype(np.float32)
@@ -373,7 +378,7 @@ def create(project: Project, wanted: dict, options: dict, check_cancel, progress
         height = maps["height"]
         if "image" in job:
             normal = cv2.resize(job["normal"], (pixels, pixels), interpolation=cv2.INTER_CUBIC)
-            seen = height_from_normals(normal)
+            seen = height_from_normals(normal, 9)
             fine = detail_height(picture, pixels / 60)
             height = 0.6 * height + 0.15 * seen + 0.25 * fine if material.layout in BUILT else 0.55 * seen + 0.45 * fine
             low, high = np.percentile(height, [0.5, 99.5])

@@ -443,4 +443,17 @@
 - **Model** (`ground_mesh.py`, `ground_layers.py`): kerbs with ramps, rails with sleepers, zebra crossings and lane lines as geometry in closed chunks; up to 8 material layers per chunk, combined by height with a tint from the orthophoto. Blender and the output view use the same rule.
 - **Interface:** surface settings and a material list with thumbnails, area shares and evidence in the Terrain panel (`material_list.py`): another variant, own words, paving pattern, own files. The orthophoto, map colours and plain surface remain available.
 - Changed as well: `map_data.py` (crossings, road areas, more ground tags; projects made before need one new map download to get crossings), `game_terrain.py`, `blender_worker.py`, `gl_view.py`, `viewport.py`, `terrain.py`, `terrain_panel.py`, `ui.py`, `jobs.py`, `models.py` (new), `segmentation.py`, `asset_ai.py`, `generation.py`, `placement_plan.py`, `pyproject.toml`, README, TASK.
-<!-- results follow -->
+- **Road levelling:** heights now blend smoothly between neighbouring roads. Before, they jumped where the nearest road changed, which made the ground ten times rougher than the elevation data.
+- **AI pictures are checked:** a picture whose borders do not join (score above 2.2; the 19 good ones scored 0.9 to 1.4, the bad one 6.1) gets a second attempt, then the computed pattern with a note. Water always uses computed waves unless it has its own description.
+- **Tests:** 93 passed, 1 skipped; pyflakes clean. New: `tests/test_ground.py` (17 tests), `tests/conftest.py` (tests never download models).
+- **Checks on real Vienna data (530 × 450 m, 4 CPU cores, no GPU):**
+  - The complete job in the real worker with AI models: 12 materials at 512 px, of which 6 pictures were already painted, took about 27 minutes on the CPU. With finished materials the terrain and the scene update take about 50 s.
+  - Ground: 40 % seen, 42 % mapped, 17 % concluded. 60 of 100 street photos were usable; they named the pavement correctly where the map also has it, except for one conflict, where the map wins.
+  - `city.blend` rendered with Cycles and the output view agree. The street has continuous rails and kerbs, and the paving blocks are 20 cm.
+  - Setup: run in a fresh environment with real `pip` and one real model download; the second start needed 0.1 s. The package sets for Windows (CPU, CUDA 12.6, 12.8 and 13.0) resolve.
+- **Known issues:**
+  - Not tested here: `start.bat` on Windows, CUDA devices, and AI materials at the default 1,024 px. Memory on a 16 GB card is planned for (models run one after the other, with a smaller size as fallback), not measured.
+  - Zebra crossings and lane lines are covered by tests only. The Vienna test project has older map data without crossings, and the public map servers were not reachable for a new download.
+  - Kerb height, rail profile, sleepers and marking patterns are usual dimensions. Road widths without a map tag are assumed.
+  - The test area only has coarse elevation data (about 26 m), so its small-scale relief is not real detail.
+- **Next:** run on the GPU computer, compare 1,024 and 2,048 px materials, check more areas (old town, countryside), grass and plants as geometry, roof materials with the same method.

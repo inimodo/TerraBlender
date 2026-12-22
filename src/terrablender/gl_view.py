@@ -188,7 +188,7 @@ void main() {
     } else if (v_part == 1) {
         base = kerb >= 0 ? to_linear(texture(colors, vec3(v_uv.x / kerb_tile, -v_uv.y / kerb_tile, kerb)).rgb) : vec3(0.35, 0.34, 0.31);
     } else if (v_part == 2) {
-        base = vec3(0.17, 0.13, 0.105); shine = 0.5;
+        base = vec3(0.098, 0.096, 0.094); shine = 0.5;
     } else if (v_part == 3) {
         base = vec3(0.27, 0.245, 0.21);
     } else {

@@ -653,6 +653,7 @@ def tints(photo, labels, visible, shade, frame: Frame):
     size = (tint_frame.columns, tint_frame.rows)
     full = np.zeros((*frame.shape, 3), np.float32)
     trust = np.zeros(frame.shape, np.float32)
+    hard = [INDEX[key] for key in ("asphalt", "paving", "sett", "concrete")]
     for r in rows:
         part = slice(r, r + BLOCK)
         colour = linear(photo[part, :, :3].astype(np.float32) / 255)
@@ -664,7 +665,11 @@ def tints(photo, labels, visible, shade, frame: Frame):
         level = value.mean(axis=2)
         # Trees throw shadows too, and cars leave rims: far too dark or bright cells say nothing about the ground.
         sport = labels[part] == INDEX["sport"]
-        trust[part] = visible[part] * (photo[part, :, 3] > 0) * np.where(sport, 1, np.clip((level - 0.45) * 5, 0, 1) * np.clip((2.4 - level) * 3, 0, 1))
+        # Pavement is grey: a distinct colour on it belongs to a vehicle, a container or a building site.
+        colourful = (value.max(axis=2) - value.min(axis=2)) / np.maximum(level, 1e-3)
+        foreign = np.where(np.isin(labels[part], hard), np.clip((colourful - 0.2) * 6, 0, 1), 0)
+        trust[part] = visible[part] * (photo[part, :, 3] > 0) * np.where(
+            sport, 1, np.clip((level - 0.45) * 5, 0, 1) * np.clip((2.4 - level) * 3, 0, 1) * (1 - foreign))
         full[part] = np.clip(value, 0, 4) * trust[part][..., None]
     ratio = cv2.resize(full, size, interpolation=cv2.INTER_AREA)
     share = cv2.resize(trust, size, interpolation=cv2.INTER_AREA)
@@ -675,13 +680,15 @@ def tints(photo, labels, visible, shade, frame: Frame):
     for index in np.unique(small):
         here = (small == index).astype(np.float32)
         w = share * here
-        around = cv2.GaussianBlur(w, (0, 0), sigma) + 0.08
-        value = (cv2.GaussianBlur(ratio * here[..., None], (0, 0), sigma) + 0.08) / around[..., None]
+        around = cv2.GaussianBlur(w, (0, 0), sigma) + 0.2
+        value = (cv2.GaussianBlur(ratio * here[..., None], (0, 0), sigma) + 0.2) / around[..., None]
         result[here > 0] = value[here > 0]
     low, high = (0.62, 1.5)
     mean = result.mean(axis=2, keepdims=True)
     chroma = np.clip(result / np.maximum(mean, 1e-3), 0.8, 1.25)
-    calm = np.clip(mean, low, high) * chroma
+    # The tint gives wear and dry spots, not a picture: weak on pavement, stronger on plants and soil.
+    paved = np.isin(small, hard)[..., None]
+    calm = np.clip(mean, low, high) ** np.where(paved, 0.55, 0.85) * (1 + (chroma - 1) * np.where(paved, 0.25, 0.7))
     colourful = np.isin(small, [INDEX["sport"]])
     result = np.where(colourful[..., None], np.clip(result, 0.1, 2.0), calm)
     colours = {KEYS[i]: (reference[i] * gain).tolist() for i in range(count) if weights[0][i] > 200 and KEYS[i] != "sport"}

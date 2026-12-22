@@ -335,7 +335,7 @@ class Tracks:
     def __init__(self, plan):
         rails, sleepers = [], []
         for xy, tram, gauge in plan.tracks:
-            line = densified(np.asarray(xy, float), 1.5)
+            line = densified(np.asarray(xy, float), 0.75)
             if len(line) < 2:
                 continue
             left, _ = frames_along(line)
@@ -367,7 +367,7 @@ class Tracks:
             start, end = part[:, :2], part[:, 2:4]
             ground = np.stack([height(start[:, 0], start[:, 1]), height(end[:, 0], end[:, 1])], axis=1)
             if tram:
-                boxes_along(builder, start, end, RAIL_WIDTH, None, ground + 0.008, "rail")
+                boxes_along(builder, start, end, RAIL_WIDTH, None, ground + 0.012, "rail")
             else:
                 boxes_along(builder, start, end, RAIL_WIDTH, ground - 0.02, ground + RAIL_TOP, "rail")
         beams = self.sleepers[here(self.sleepers[:, 0], self.sleepers[:, 1])]

@@ -31,6 +31,9 @@ STEPS = 4
 FILES = ("color_height.png", "normal_roughness.png", "thumb.jpg", "material.json")
 # Materials whose elements stay exactly where the drawing puts them; their relief is taken from it as well.
 BUILT = {"slabs", "setts", "kerb"}
+# Painted waves run in one direction and never join at the borders, so water uses the computed ones.
+COMPUTED = {"water"}
+SEAM_LIMIT = 2.2
 
 
 def ready() -> tuple[bool, str]:
@@ -94,6 +97,18 @@ def seamless(image: np.ndarray, margin: int) -> np.ndarray:
     return close_seam(across.transpose(1, 0, 2), margin).transpose(1, 0, 2)
 
 
+def seam_strength(tile: np.ndarray) -> float:
+    """How much stronger the picture changes near the joined borders than elsewhere; about 1 when the seam is invisible."""
+    size = tile.shape[0]
+    broad, step, zone = blur(tile.astype(np.float32), size / 100), max(2, size // 64), size // 12
+    strength = []
+    for image in (broad, broad.transpose(1, 0, 2)):
+        change = np.abs(np.roll(image, -step, 0) - np.roll(image, step, 0)).mean(axis=(1, 2))
+        near = max(change[:3].max(), change[-zone:].max())
+        strength.append(near / max(np.percentile(change[zone:-zone], 98), 1e-4))
+    return float(max(strength))
+
+
 def linear(values: np.ndarray) -> np.ndarray:
     return np.where(values <= 0.04045, values / 12.92, ((values + 0.055) / 1.055) ** 2.4).astype(np.float32)
 
@@ -107,8 +122,8 @@ def finish_color(image: np.ndarray, target: np.ndarray, natural: bool) -> np.nda
     """An sRGB picture without large blotches (they would show the repetition) and with a given mean linear colour."""
     values = linear(image)
     level = values.mean(axis=2, keepdims=True)
-    broad = blur(np.repeat(level, 3, axis=2), image.shape[0] / 10)
-    values = values * (level.mean() / np.maximum(broad, 1e-3)) ** 0.8
+    broad = blur(np.repeat(level, 3, axis=2), image.shape[0] / 18)
+    values = values * (level.mean() / np.maximum(broad, 1e-3)) ** 0.92
     # Stains and bright patches are softened: the same spot every few metres would give the repetition away.
     spots = np.log(np.maximum(blur(values.mean(axis=2), image.shape[0] / 90), 1e-3))
     spots -= np.median(spots)
@@ -167,7 +182,7 @@ def paint(jobs: list[dict], size: int, device: str, check_cancel, progress, cach
 
     Pictures are kept in ``cache``, so an interrupted job continues where it stopped."""
     for job in jobs:
-        parts = [PAINTER, STEPS, size, job["seed"], job["prompt"]]
+        parts = [PAINTER, STEPS, size, job.get("paint_seed", job["seed"]), job["prompt"]]
         digest = hashlib.sha256(json.dumps(parts).encode() + job["drawing"].tobytes() + (job["photo"].tobytes() if job["photo"] is not None else b""))
         job["file"] = cache / f"{job['key']}-{digest.hexdigest()[:20]}.png"
         if job["file"].is_file():
@@ -216,7 +231,7 @@ def paint(jobs: list[dict], size: int, device: str, check_cancel, progress, cach
                     with torch.inference_mode():
                         result = pipeline(image=pictures, prompt_embeds=job["words"], height=pictures[0].height, width=pictures[0].width,
                                           num_inference_steps=STEPS, guidance_scale=1.0, callback_on_step_end=step,
-                                          generator=torch.Generator("cpu").manual_seed(job["seed"])).images[0]
+                                          generator=torch.Generator("cpu").manual_seed(job.get("paint_seed", job["seed"]))).images[0]
                     break
                 except torch.OutOfMemoryError:
                     release(device)
@@ -282,7 +297,7 @@ def outdated(project: Project, record: dict, options: dict, form: str | None = N
     if record["origin"] == "own files":
         return True
     wants_ai = options.get("engine", "ai") == "ai" and ready()[0]
-    return ((record["origin"] == "ai") != wants_ai or record.get("wanted_size", record["size"]) != int(options.get("material_px", 1024))
+    return ((record.get("engine", record["origin"]) == "ai") != wants_ai or record.get("wanted_size", record["size"]) != int(options.get("material_px", 1024))
             or record.get("seed", 0) != int(own.get("seed", 0)) or record.get("description", "") != own.get("description", "")
             or record.get("form") != form)
 
@@ -349,14 +364,25 @@ def create(project: Project, wanted: dict, options: dict, check_cancel, progress
         jobs.append({"key": key, "seed": seed, "maps": maps, "photo": photo, "form": form, "color": details.get("color"),
                      "prompt": prompt_for(key, own.get("description", ""), photo is not None, form),
                      "drawing": lit(maps, MATERIALS[key].relief_m, MATERIALS[key].tile_m), "reference": details.get("photo")})
-    record = {"origin": "computed", "licence": "Created with TerraBlender"}
+    computed = record = {"origin": "computed", "licence": "Created with TerraBlender"}
     if use_ai and jobs:
         from .segmentation import resolve_device
 
         device = resolve_device(options.get("device", "auto"), project.settings().get("cuda_devices", []))
         try:
-            paint(jobs, size, device, check_cancel, progress, project.file("cache/ground/painted"))
-            read_relief(jobs, device, check_cancel, progress)
+            waiting = [job for job in jobs if job["key"] not in COMPUTED or own_settings(project, job["key"]).get("description")]
+            for attempt in range(2):        # A picture whose borders do not join gets a second try.
+                paint(waiting, size, device, check_cancel, progress, project.file("cache/ground/painted"))
+                waiting = [job for job in waiting if seam_strength(job["image"]) > SEAM_LIMIT]
+                for job in waiting:
+                    del job["image"]
+                    job["paint_seed"] = job["seed"] + 1000
+                    job["note"] = f"the AI picture of {MATERIALS[job['key']].label} did not join at its borders"
+                if not waiting:
+                    break
+            painted = [job for job in jobs if "image" in job]
+            if painted:
+                read_relief(painted, device, check_cancel, progress)
         except models.Unavailable as error:
             reason = str(error)
             for job in jobs:
@@ -387,9 +413,9 @@ def create(project: Project, wanted: dict, options: dict, check_cancel, progress
         final = {"albedo": finish_color(picture, target, material.natural), "height": height,
                  "roughness": roughness(key, picture, maps["roughness"])}
         result[key] = save_material(project, key, final, {
-            **record, "seed": job["seed"], "wanted_size": size, "form": job["form"], "description": own_settings(project, key).get("description", ""), "prompt": job["prompt"] if "image" in job else None,
+            **(record if "image" in job else computed), "engine": "ai" if use_ai else "layout", "seed": job["seed"], "wanted_size": size, "form": job["form"], "description": own_settings(project, key).get("description", ""), "prompt": job["prompt"] if "image" in job else None,
             "reference_photo": Path(job["reference"]).name if job["photo"] is not None else None,
-            "note": "" if "image" in job or options.get("engine") == "layout" else reason})
+            "note": "" if "image" in job or options.get("engine") == "layout" else job.get("note", "") if use_ai else reason})
         project.set_state("ground_materials", {**(project.state("ground_materials") or {}), key: result[key]})
     return result
 

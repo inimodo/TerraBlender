@@ -132,6 +132,19 @@ def test_kerbs_cut_a_closed_terrain():
     assert np.cross(corners[:, 1] - corners[:, 0], corners[:, 2] - corners[:, 0])[:, 2].min() > -1e-6
 
 
+def test_levelled_roads_do_not_tear_the_ground():
+    from terrablender.game_terrain import Lattice
+
+    lattice = Lattice((0, 0, 100, 100), {"dx": 1.0, "dy": 1.0, "columns": 1, "rows": 1, "cells_x": 100, "cells_y": 100})
+    xs = np.arange(101)
+    lattice.heights = np.tile(100 + 0.06 * xs, (101, 1)).astype(np.float32)           # a slope across two parallel ways
+    roads = [{"xy": np.array([[30.0, 0], [30, 100]]), "width": 8.0}, {"xy": np.array([[38.0, 0], [38, 100]]), "width": 2.0}]
+    assert lattice.level_roads(roads) == 2
+    row = lattice.heights[50]
+    assert np.ptp(row[27:34]) < 0.12 and row[30] == pytest.approx(101.8, abs=0.06)     # flat across the road
+    assert np.abs(np.diff(row)).max() < 0.25 and row[60] == pytest.approx(103.6)        # no steps beside it
+
+
 def test_kerbs_are_lowered_where_people_and_side_roads_cross():
     streets = ground_mesh.Streets.of(street_plan())
     boundary = streets.road.boundary
@@ -328,6 +341,37 @@ def test_painted_pictures_survive_an_interruption(tmp_path, monkeypatch):
     assert not ground_materials.outdated(project, record, options)
     project.mutate_settings(lambda data: data.__setitem__("ground_materials", {}))
     assert ground_materials.outdated(project, record, options)
+
+
+def test_pictures_that_do_not_join_are_not_used(tmp_path, monkeypatch):
+    from terrablender.project import Project
+
+    project = Project.create(tmp_path / "p")
+    seeds = Counter()
+
+    def paint(jobs, size, device, check_cancel, progress, cache):
+        for job in jobs:
+            if "image" in job:
+                continue
+            seeds[job["key"]] += 1
+            job["image"] = np.clip(job["maps"]["albedo"] * 0.9, 0, 1)
+            if job["key"] == "grass" or job["key"] == "gravel" and "paint_seed" not in job:
+                job["image"] = np.clip(job["image"] * np.linspace(0.4, 1.4, 256)[:, None, None], 0, 1).astype(np.float32)
+
+    def relief(jobs, *rest):
+        for job in jobs:
+            job["normal"] = np.dstack([np.zeros((256, 256, 2), np.float32), np.ones((256, 256), np.float32)])
+    monkeypatch.setattr(ground_materials, "paint", paint)
+    monkeypatch.setattr(ground_materials, "read_relief", relief)
+    monkeypatch.setattr(ground_materials, "ready", lambda: (True, ""))
+    monkeypatch.setattr("terrablender.segmentation.resolve_device", lambda *_: "cpu")
+    options = {"material_px": 256, "engine": "ai"}
+    records = ground_materials.create(project, {key: {} for key in ("paving", "grass", "gravel", "water")}, options, lambda: None, lambda text: None)
+    assert {key: record["origin"] for key, record in records.items()} == {"paving": "ai", "grass": "computed", "gravel": "ai", "water": "computed"}
+    assert "Lawn" in records["grass"]["note"] and not records["water"]["note"] and not records["gravel"]["note"]
+    assert seeds == {"paving": 1, "grass": 2, "gravel": 2}
+    # They are finished: the next terrain does not try again.
+    assert not any(ground_materials.outdated(project, record, options) for record in records.values())
 
 
 def test_materials_are_changed_in_the_panel(tmp_path, monkeypatch):

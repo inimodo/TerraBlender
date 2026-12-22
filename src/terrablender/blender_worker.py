@@ -198,7 +198,7 @@ def build_asset(request):
     preview(collection.objects, directory / "preview.json")
 
 
-PLAIN = {"rail": ("Rail steel", "#6e6259", 0.45, 0.85), "sleeper": ("Concrete sleeper", "#8d877d", 0.9, 0.0),
+PLAIN = {"rail": ("Rail steel", "#6b6966", 0.45, 0.85), "sleeper": ("Concrete sleeper", "#8d877d", 0.9, 0.0),
          "marking": ("Road marking", "#d6d5d0", 0.6, 0.0)}
 TERRAIN_PARTS = ("ground", "kerb", "rail", "sleeper", "marking")
 HEIGHT_SHARE, BLEND, TINT_RANGE = 0.35, 0.18, 2.0       # the rule of ground_layers.blend_weights

@@ -226,7 +226,7 @@ class Lattice:
         shape_ = self.heights.shape
         total = np.zeros(shape_[0] * shape_[1])
         count = np.zeros(shape_[0] * shape_[1])
-        half = np.zeros(shape_[0] * shape_[1])
+        classes = {}        # half width in steps of 0.5 m → lattice points on such roads
         step = min(self.dx, self.dy) * 0.7
         used = 0
         for road in roads:
@@ -245,17 +245,29 @@ class Lattice:
             along = np.minimum(np.arange(len(heights)), np.arange(len(heights))[::-1]) / (2 * sigma)
             soft = heights + (soft - heights) * np.clip(along, 0, 1)
             index = row.round().astype(int) * shape_[1] + col.round().astype(int)
-            np.add.at(total, index, soft)
-            np.add.at(count, index, 1)
-            np.maximum.at(half, index, road["width"] / 2)
+            # Where roads meet, the wider one sets the height.
+            importance = (road["width"] / 3) ** 2
+            np.add.at(total, index, soft * importance)
+            np.add.at(count, index, importance)
+            classes.setdefault(round(road["width"]) / 2, []).append(index)
             used += 1
-        seeds = (count > 0).reshape(shape_)
         if not used:
             return 0
-        distance, nearest = self.nearest(seeds)
-        target = (total / np.maximum(count, 1))[nearest]
-        width = half[nearest] + 0.5
-        weight = 1 - smoothstep(width, width + np.maximum(2.5, width), distance)
+        # Heights of the centre lines spread sideways as a weighted mean, so they change smoothly between roads.
+        mean = float(self.heights.mean())
+        spread = [np.zeros(shape_, np.float32), np.zeros(shape_, np.float32)]
+        for sigma_m, share in ((1.5, 1.0), (4.0, 0.03), (12.0, 0.001)):
+            for number, values in enumerate((total - mean * count, count)):
+                spread[number] += share * cv2.GaussianBlur(values.reshape(shape_).astype(np.float32), (0, 0), sigmaX=sigma_m / self.dx,
+                                                           sigmaY=sigma_m / self.dy, borderType=cv2.BORDER_CONSTANT)
+        target = np.where(spread[1] > 1e-9, spread[0] / np.maximum(spread[1], 1e-9) + mean, self.heights)
+        weight = np.zeros(shape_, np.float32)
+        for half, indices in classes.items():
+            seeds = np.zeros(shape_[0] * shape_[1], bool)
+            seeds[np.concatenate(indices)] = True
+            distance, _ = self.nearest(seeds.reshape(shape_))
+            width = half + 0.5
+            weight = np.maximum(weight, 1 - smoothstep(width, width + max(4.0, width), distance))
         self.heights = (self.heights + (target - self.heights) * weight).astype(np.float32)
         return used
 

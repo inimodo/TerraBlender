@@ -124,6 +124,17 @@ The orthophoto is evidence for what the ground is, not its texture. Generation h
 
 The panel lists the materials with thumbnails, the area each covers and how the ground is known: **seen** in photos, **mapped**, or **concluded**. For each material you can create another variant, describe it in your own words, choose the paving pattern, or use your own texture files (for example a CC0 material set with colour, normal, roughness and displacement). Finished materials are reused, and earlier versions are kept in `assets/materials`.
 
+**Large areas.** The size of the area decides how fine the ground is:
+
+| Area | Ground cells with 64 GB of memory | Streets |
+| --- | --- | --- |
+| up to about 3 × 3 km | 0.2 m | kerbs, rails, markings |
+| 5 × 5 km | about 0.3 m | kerbs, rails, markings |
+| more than 30 km² | 0.35 m and more | drawn as materials, no kerbs, rails or markings |
+| 700 km² | about 1.7 m | as above |
+
+Computers with less memory use larger cells. The orthophoto is also limited by its download: a photo with pixels of more than 2 m is read by its colours, because the AI model cannot recognise anything in it. The panel states the cell size before you start, and the report repeats it. For a game with streets seen from the ground, choose an area of up to about 3 × 3 km. An interrupted recognition continues where it stopped.
+
 Positions come from the data. Kerb height, rail profile, sleeper spacing and marking patterns are usual dimensions, not measurements, and the paint and stones of a material are generated, not photographed.
 
 Gaps in the elevation data are interpolated, and the report states their share. The terrain folder also holds `heightmap.png` (16 bit) and `heightmap.json` for engines that build terrain from a heightmap. The panel says when newer data or settings are waiting.

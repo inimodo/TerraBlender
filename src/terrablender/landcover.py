@@ -103,7 +103,9 @@ class LandCoverModel:
             self.torch.cuda.empty_cache()
 
     def probabilities(self, rgb: np.ndarray, check_cancel=lambda: None, progress=lambda message: None) -> np.ndarray:
-        """Class probabilities (classes, rows, columns) of an image with 20 cm pixels, as 16-bit floats."""
+        """Class probabilities (classes, rows, columns) of an image, as 16-bit floats.
+
+        Needs about 80 bytes per pixel; the caller passes large areas in blocks."""
         torch = self.torch
         rows, columns = rgb.shape[:2]
         step = TILE_PX - OVERLAP_PX
@@ -119,18 +121,28 @@ class LandCoverModel:
         starts = [(y, x) for y in range(0, padded.shape[0] - TILE_PX + 1, step) for x in range(0, padded.shape[1] - TILE_PX + 1, step)]
         batch = 8 if self.device != "cpu" else 2
         mean, std = (torch.tensor(v, device=self.device).view(1, 3, 1, 1) for v in (MEAN, STD))
-        for first in range(0, len(starts), batch):
+        first = 0
+        while first < len(starts):
             check_cancel()
             progress(f"Recognising the ground in the orthophoto · {min(first + batch, len(starts))} of {len(starts)} tiles")
             group = starts[first:first + batch]
             pixels = np.stack([padded[y:y + TILE_PX, x:x + TILE_PX, :3] for y, x in group])
-            with self.lock, torch.inference_mode():
-                image = (torch.from_numpy(pixels).to(self.device).permute(0, 3, 1, 2).float() - mean) / std
-                with torch.autocast("cuda", dtype=torch.float16, enabled=self.device != "cpu"):
-                    scores = self.network(image)
-                shares = scores[:, :len(CLASSES)].float().softmax(1).cpu().numpy()
+            try:
+                with self.lock, torch.inference_mode():
+                    image = (torch.from_numpy(pixels).to(self.device).permute(0, 3, 1, 2).float() - mean) / std
+                    with torch.autocast("cuda", dtype=torch.float16, enabled=self.device != "cpu"):
+                        scores = self.network(image)
+                    shares = scores[:, :len(CLASSES)].float().softmax(1).cpu().numpy()
+            except torch.OutOfMemoryError:
+                if batch == 1:
+                    raise
+                image = scores = None
+                torch.cuda.empty_cache()
+                batch //= 2             # another program uses the graphics card: continue with fewer tiles at a time
+                continue
             for (y, x), share in zip(group, shares):
                 total[:, y:y + TILE_PX, x:x + TILE_PX] += share * window
                 weight[y:y + TILE_PX, x:x + TILE_PX] += window
+            first += len(group)
         total /= np.maximum(weight, 1e-6)
         return total[:, pad:pad + rows, pad:pad + columns].astype(np.float16)

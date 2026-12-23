@@ -480,7 +480,10 @@ class Worker:
             if publication and publication[0] == job_id:
                 # Preserve the journal if the canonical scene was replaced but SQLite did not finish.
                 raise
-            self.finish(job_id, "failed", "Failed", str(error))
+            text = str(error)
+            if isinstance(error, MemoryError):
+                text = f"Not enough memory for this step. Close other programs or choose a smaller project area. {text}"
+            self.finish(job_id, "failed", "Failed", text)
 
     def run_pending(self) -> bool:
         try:

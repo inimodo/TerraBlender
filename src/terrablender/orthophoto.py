@@ -46,6 +46,19 @@ def read_photo(sources, settings, bounds, width: int, height: int):
     return rgba if rgba[..., 3].any() else None
 
 
+def photo_raster(sources, settings, frame, check_cancel=lambda: None, progress=lambda share: None, rows: int = 1024) -> np.ndarray:
+    """The orthophotos over a whole raster frame as RGBA, read in strips so that only the result needs memory."""
+    result = np.zeros((frame.rows, frame.columns, 4), np.uint8)
+    for top in range(0, frame.rows, rows):
+        check_cancel()
+        progress(top / frame.rows)
+        part = frame.window(top, min(top + rows, frame.rows), 0, frame.columns)
+        strip = read_photo(sources, settings, (part.west, part.south, part.east, part.north), part.columns, part.rows)
+        if strip is not None:
+            result[top:top + part.rows] = strip
+    return result
+
+
 def photo_sources(project: Project, settings: dict) -> list:
     result = []
     terrain = project.state("terrain") or {"sources": {}}
@@ -65,4 +78,5 @@ def photo_sources(project: Project, settings: dict) -> list:
                         low, high = np.percentile(sample.compressed(), [2, 98])
                         stretch = (float(low), float(high)) if high > low else None
                 result.append((path, bounds, max((bounds[2] - bounds[0]) / raster.width, 1e-6), stretch))
-    return result
+    # Later pictures are painted over earlier ones, so the finest comes last.
+    return sorted(result, key=lambda item: -item[2])

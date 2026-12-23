@@ -22,6 +22,27 @@ def background_flags() -> dict:
     return {"start_new_session": True}
 
 
+def memory() -> tuple[float, float] | None:
+    """Installed and free memory in bytes, or None when the system does not tell."""
+    try:
+        if sys.platform == "win32":
+            import ctypes
+
+            class Status(ctypes.Structure):
+                _fields_ = [("length", ctypes.c_uint32), ("load", ctypes.c_uint32)] + [
+                    (name, ctypes.c_uint64) for name in ("total", "free", "page_total", "page_free", "virtual_total", "virtual_free", "extended")]
+            status = Status()
+            status.length = ctypes.sizeof(Status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            return float(status.total), float(status.free)
+        with open("/proc/meminfo", encoding="ascii") as file:
+            values = {line.split(":")[0]: float(line.split()[1]) * 1024 for line in file}
+        return values["MemTotal"], values["MemAvailable"]
+    except (OSError, KeyError, ValueError, AttributeError):
+        return None
+
+
 def version_key(path: str) -> tuple:
     return tuple(int(part) for part in re.findall(r"\d+", Path(path).parent.name)) or (0,)
 

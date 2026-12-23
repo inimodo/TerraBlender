@@ -6,8 +6,9 @@ from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QDoubleSpinBox, QLabel, QScrollArea, QFrame, QVBoxLayout, QWidget
 
 from .dialogs import form_layout, note, section
-from .game_terrain import (AREA_MODES, CHUNKS, ENGINES, PADS, SCALE_RANGE, SMOOTHING, SPACINGS, SURFACES, TERRAIN_DEFAULTS,
-                           TEXTURE_SIZES, describe_layout, layout as chunk_layout, terrain_bounds)
+from .game_terrain import (AREA_MODES, CHUNKS, COARSE_CELL_M, ENGINES, PADS, SCALE_RANGE, SMOOTHING, SPACINGS, STREET_KM2,
+                           SURFACES, TERRAIN_DEFAULTS, TEXTURE_SIZES, describe_layout, layout as chunk_layout, terrain_bounds)
+from .ground import cell_size
 from .ground_materials import SIZES, materials
 from .material_list import MaterialList
 from .panel_parts import JobStrip, primary_button
@@ -185,6 +186,11 @@ class TerrainPanel(QWidget):
             if plan["reduced"]:
                 text += ". The spacing was widened to stay within the vertex limit"
             text += f". {limited}." if limited else "."
+            cell, size = cell_size(bounds), plan["width"] * plan["height"] / 1e6
+            if ground and cell > COARSE_CELL_M:
+                text += (f" This area is large ({size:,.0f} km²): the ground materials get cells of {cell:.1f} m"
+                         + (" and there are no kerbs, rails and markings" if size > STREET_KM2 else "")
+                         + ". For streets seen from the ground, choose an area of up to about 3 × 3 km.")
             self.button.setEnabled(True)
         except (ValueError, KeyError) as error:
             text = str(error) if isinstance(error, ValueError) else ""

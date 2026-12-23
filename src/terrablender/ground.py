@@ -32,14 +32,21 @@ from .ground_layouts import MATERIALS
 from .map_data import on_ground
 from .project import Project
 from .providers import structure_of
+from .system import memory
 
 KEYS = tuple(MATERIALS)
 INDEX = {key: index for index, key in enumerate(KEYS)}
 ZONES = ("open", "road", "sidewalk", "path", "rail", "parking", "plaza", "green", "forest", "sport", "water")
 ZONE = {name: index for index, name in enumerate(ZONES)}
-MAX_CELLS = 60_000_000
+MAX_CELLS = 250_000_000            # about 34 bytes each at the peak; fewer with little memory, see cell_limit
+COARSE_CELLS, TINT_CELLS = 16_000_000, 24_000_000
+MODEL_PX = 2048                    # pixels of the orthophoto the land-cover model gets at a time
+MODEL_TILES = {"cuda": 18_000, "cpu": 1_500}       # beyond this many the model reads a coarser picture
+COARSEST_M = {"cuda": 0.4, "cpu": 0.6}             # ... but never coarser than this: it no longer recognises things
+KEPT_COVERS = 3
+READABLE_M = 2.0                   # orthophotos with larger pixels show too little for the model
 BLOCK, MARGIN = 1536, 160
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 # OpenStreetMap surface tags and the material they stand for.
 SURFACES = {
@@ -90,7 +97,8 @@ class Frame:
     @classmethod
     def over(cls, bounds, cell: float, limit: int = MAX_CELLS):
         west, south, east, north = map(float, bounds)
-        cell = max(cell, math.sqrt((east - west) * (north - south) / limit))
+        # OpenCV images may have at most 32,767 rows and columns.
+        cell = max(cell, math.sqrt((east - west) * (north - south) / limit), max(east - west, north - south) / 30_000)
         return cls(west, south, east, north, max(2, round((east - west) / cell)), max(2, round((north - south) / cell)))
 
     @property
@@ -125,6 +133,26 @@ class Frame:
             rings = [np.round(((np.asarray(ring.coords)[:, :2] - (self.west, self.north)) * (1 / self.dx, -1 / self.dy) - 0.5) * 256)
                      .astype(np.int32) for ring in (part.exterior, *part.interiors)]
             cv2.fillPoly(image, rings, value, lineType=cv2.LINE_AA if smooth else cv2.LINE_8, shift=8)
+
+
+def cell_limit() -> int:
+    """How many cells fit into this computer's memory. The same on every run, so that cached results stay valid."""
+    total = (memory() or (0, 0))[0] / 2 ** 30
+    return MAX_CELLS if total > 44 else 120_000_000 if total > 22 else 60_000_000
+
+
+def cell_size(bounds) -> float:
+    """Metres per ground cell that an area of this size gets."""
+    return Frame.over(bounds, GROUND_OPTIONS["cell"], cell_limit()).cell
+
+
+def crop(image: np.ndarray, source: Frame, target: Frame) -> np.ndarray:
+    """The part of a coarse raster under ``target``, at the resolution of ``target``."""
+    sx, sy = target.dx / source.dx, target.dy / source.dy
+    matrix = np.array([[sx, 0, (target.west - source.west) / source.dx + sx / 2 - 0.5],
+                       [0, sy, (source.north - target.north) / source.dy + sy / 2 - 0.5]])
+    return cv2.warpAffine(image, matrix, (target.columns, target.rows), flags=cv2.INTER_LINEAR | cv2.WARP_INVERSE_MAP,
+                          borderMode=cv2.BORDER_REPLICATE)
 
 
 # ---------------------------------------------------------------- the map as areas
@@ -162,9 +190,50 @@ class Plan:
     crossings: list = field(default_factory=list)
     walks: list = field(default_factory=list)       # centre lines of paths
     tracks: list = field(default_factory=list)      # centre lines of rails on the ground: (xy, is_tram, gauge)
+    tree: object = None                             # spatial index of the footprints, made when needed
+
+    def footprints(self, frame):
+        """The building footprints that touch a raster frame."""
+        if self.tree is None:
+            self.tree = shapely.STRtree([footprint for footprint, _ in self.buildings])
+        return [self.buildings[i][0] for i in np.sort(self.tree.query(shapely.box(frame.west, frame.south, frame.east, frame.north)))]
+
+    def vote(self, votes: dict) -> None:
+        """Surfaces recognised in street photos count where the map names none."""
+        self.zones = [(zone, geometry, INDEX.get(votes.get(identity), -1) if material < 0 else material, identity)
+                      for zone, geometry, material, identity in self.zones]
 
     def hard_edges(self):
         return [geometry for zone, geometry, _, _ in self.zones if zone in {"road", "path", "parking", "plaza"}]
+
+
+def in_tiles(parts, work, reach: float, tile: float = 1500.0):
+    """``work`` applied to the union of ``parts``. Large areas are worked on tile by tile on all cores, which takes
+    seconds where one shape of a whole city takes minutes. ``reach``: how far (m) the result depends on its surroundings."""
+    parts = np.array([part for item in parts for part in shapely.get_parts(item)], dtype=object)
+    west, south, east, north = shapely.total_bounds(parts)
+    columns, rows = max(1, math.ceil((east - west) / tile)), max(1, math.ceil((north - south) / tile))
+    if columns * rows <= 9:
+        return work(shapely.union_all(parts))
+    tree = shapely.STRtree(parts)
+    west, south, wide, high = west - reach, south - reach, (east - west + 2 * reach) / columns, (north - south + 2 * reach) / rows
+
+    def one(position):
+        c, r = position
+        box = shapely.box(west + c * wide, south + r * high, west + (c + 1) * wide, south + (r + 1) * high)
+        around = box.buffer(reach + 1, join_style="mitre")
+        near = parts[tree.query(around, predicate="intersects")]
+        if not len(near):
+            return shapely.Polygon()
+        near = shapely.make_valid(shapely.intersection(near, around))
+        return shapely.union_all(polygons(work(shapely.union_all(near)).intersection(box)))
+    with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 1))) as pool:
+        return shapely.union_all(list(pool.map(one, [(c, r) for r in range(rows) for c in range(columns)])))
+
+
+def rounded(merged):
+    """Closing the gaps between the strips gives junctions their rounded corners."""
+    return merged.buffer(3.0, quad_segs=6).buffer(-3.0, quad_segs=6)
 
 
 NATURE = {"sand": "sand", "beach": "sand", "bare_rock": "rock", "scree": "ballast", "shingle": "gravel", "scrub": "planting",
@@ -229,15 +298,14 @@ def plan_ground(project: Project, data, bounds, votes: dict | None = None) -> Pl
     lots = [geometry for zone, geometry, _, _ in result.zones if zone == "parking"]
     open_air = area.difference(result.covered)
     if driven:
-        # Closing the gaps between the strips gives junctions their rounded corners.
-        merged = shapely.union_all(driven + lots).buffer(3.0, quad_segs=6).buffer(-3.0, quad_segs=6)
-        result.roads = shapely.make_valid(merged.intersection(open_air)).buffer(0)
+        merged = in_tiles(driven + lots, rounded, 8.0)
+        result.roads = shapely.union_all(polygons(shapely.make_valid(merged.intersection(open_air))))
         roads.insert(0, ("road", result.roads, -1, "junctions"))
     if kerbed:
-        merged = shapely.union_all(kerbed + lots).buffer(3.0, quad_segs=6).buffer(-3.0, quad_segs=6)
-        result.kerbed = shapely.make_valid(merged.intersection(open_air)).buffer(0)
+        merged = in_tiles(kerbed + lots, rounded, 8.0)
+        result.kerbed = shapely.union_all(polygons(shapely.make_valid(merged.intersection(open_air))))
     if result.roads is not None:
-        result.zones.append(("sidewalk", result.roads.buffer(4.5).difference(result.roads), INDEX.get(votes.get("sidewalk"), -1), "sidewalk"))
+        result.zones.append(("sidewalk", in_tiles([result.roads], lambda roads: roads.buffer(4.5).difference(roads), 8.0), INDEX.get(votes.get("sidewalk"), -1), "sidewalk"))
     if rails:
         # The ballast continues between parallel tracks and to both sides.
         bed = shapely.union_all([item[1] for item in rails]).buffer(2.6, quad_segs=4).buffer(-1.4, quad_segs=4)
@@ -353,7 +421,7 @@ def cover_from_colour(rgb: np.ndarray, valid: np.ndarray, plan: Plan, frame: Fra
     green = 1 / (1 + np.exp(-((2 * pixels[..., 1] - pixels[..., 0] - pixels[..., 2]) / total - 0.055) * 60))
     green = cv2.GaussianBlur(green, (0, 0), max(0.5, 0.4 / frame.cell))
     roof = np.zeros(frame.shape, np.uint8)
-    for footprint, _ in plan.buildings:
+    for footprint in plan.footprints(frame):
         frame.fill(roof, footprint, 1)
     result = np.zeros((len(COVER), *frame.shape), np.float32)
     result[COVER.index("herbaceous")] = green * (1 - roof)
@@ -362,67 +430,122 @@ def cover_from_colour(rgb: np.ndarray, valid: np.ndarray, plan: Plan, frame: Fra
     return result * valid
 
 
-def land_cover(project: Project, frame: Frame, photo: np.ndarray, plan: Plan, options: dict, key: str, check_cancel, progress):
-    """Shares of ``COVER`` per cell as bytes (cells × 11), read once per orthophoto and kept in the project's cache."""
+def reading_size(area_m2: float, device: str) -> float:
+    """Metres per pixel at which the model reads the orthophoto: 20 cm, or coarser when an area is very large."""
+    kind = "cpu" if device == "cpu" else "cuda"
+    step = landcover.TILE_PX - landcover.OVERLAP_PX
+    return float(np.clip(math.sqrt(area_m2 / MODEL_TILES[kind]) / step, landcover.GSD_M, COARSEST_M[kind]))
+
+
+def land_cover(project: Project, frame: Frame, photo: np.ndarray, sources, plan: Plan, options: dict, check_cancel, progress):
+    """Shares of ``COVER`` per cell as bytes (cells × 11), read once per orthophoto and kept in the project's cache.
+
+    The model reads the original pictures block by block, never the coarser raster of a large area, because it needs
+    to see details. An interrupted run continues with the next block."""
+    from .orthophoto import read_photo
     from .segmentation import resolve_device
 
+    settings = project.settings()
     folder = project.file("cache/ground")
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / f"cover-{key}.npy"
-    names = [COVER.index(JOINED.get(name, name)) for name in landcover.CLASSES]
 
     def by_colour(reason):
-        rows = [cover_from_colour(photo[r:r + BLOCK, :, :3], photo[r:r + BLOCK, :, 3] > 0, plan,
-                                  frame.window(r, min(r + BLOCK, frame.rows), 0, frame.columns)) for r in range(0, frame.rows, BLOCK)]
-        return np.moveaxis(np.round(np.concatenate(rows, axis=1) * 255).astype(np.uint8), 0, -1), {
-            "method": "its colours", "note": f"The ground was read from the orthophoto's colours only. {reason}"}
+        cover = np.zeros((*frame.shape, len(COVER)), np.uint8)
+        for r in range(0, frame.rows, BLOCK):
+            part = slice(r, min(r + BLOCK, frame.rows))
+            found = cover_from_colour(photo[part, :, :3], photo[part, :, 3] > 0, plan, frame.window(part.start, part.stop, 0, frame.columns))
+            cover[part] = np.moveaxis(np.round(found * 255).astype(np.uint8), 0, -1)
+        return cover, {"method": "its colours", "note": f"The ground was read from the orthophoto's colours only. {reason}"}
+    finest = min(item[2] for item in sources)
+    x0, y0 = settings["origin"][:2]
+
+    def readable(window):
+        """Whether an orthophoto with small enough pixels touches the window."""
+        return any(metres <= READABLE_M and west - x0 < window.east and east - x0 > window.west and south - y0 < window.north
+                   and north - y0 > window.south for _, (west, south, east, north), metres, _ in sources)
+    if finest > READABLE_M:
+        return by_colour(f"Its pixels of {finest:.1f} m are too coarse for the AI model. A smaller project area gets an orthophoto with finer pixels.")
     ready, reason = landcover.ready(options["device"])
     if not ready:
         return by_colour(reason)
-    record = {"method": "FLAIR-HUB land cover", "model": landcover.MODEL_ID, "licence": models.MODELS[landcover.MODEL_ID].licence}
+    device = resolve_device(options["device"], settings.get("cuda_devices", []))
+    pixel = reading_size((frame.east - frame.west) * (frame.north - frame.south), device)
+    record = {"method": "FLAIR-HUB land cover", "model": landcover.MODEL_ID, "licence": models.MODELS[landcover.MODEL_ID].licence,
+              "read_at_m": round(pixel, 2)}
+    parts = [CACHE_VERSION, landcover.MODEL_ID, [str(item[0].name) for item in sources], frame.west, frame.south, frame.east, frame.north,
+             frame.shape, settings["crs"], settings["origin"], round(pixel, 3)]
+    coarse = max(item[2] for item in sources)
+    if coarse > READABLE_M:
+        record["note"] = f"Where the orthophoto has pixels of {coarse:.1f} m, the ground was read from its colours only."
+    path = folder / f"cover-{hashlib.sha256(json.dumps(parts).encode()).hexdigest()[:24]}.npy"
+    shape_ = (*frame.shape, len(COVER))
     if path.is_file():
         try:
-            cover = np.load(path)
-            if cover.shape == (*frame.shape, len(COVER)):
+            cover = np.load(path, mmap_mode="r")
+            if cover.shape == shape_:
                 return cover, record
         except (OSError, ValueError):
             pass
-    # The model expects 20 cm pixels; other resolutions are resampled for it.
-    factor = frame.cell / landcover.GSD_M
-    device = resolve_device(options["device"], project.settings().get("cuda_devices", []))
+        cover = None
     try:
         model = landcover.LandCoverModel(device, progress)
     except models.Unavailable as error:
         return by_colour(str(error))
-    cover = np.zeros((*frame.shape, len(COVER)), np.uint8)
-    size, edge = 2048, 96
+    names = [COVER.index(JOINED.get(name, name)) for name in landcover.CLASSES]
+    size, edge = max(1, int(MODEL_PX * pixel / frame.cell)), math.ceil(96 * pixel / frame.cell)
     blocks = [(r, c) for r in range(0, frame.rows, size) for c in range(0, frame.columns, size)]
+    unfinished, state = path.with_suffix(".part.npy"), path.with_suffix(".part.json")
+    done = 0
+    try:
+        cover = np.lib.format.open_memmap(unfinished, mode="r+")
+        done = int(json.loads(state.read_text())["done"]) if cover.shape == shape_ else 0
+    except (OSError, ValueError, KeyError):
+        cover, done = None, 0
+    if not done:
+        cover = None
+        cover = np.lib.format.open_memmap(unfinished, mode="w+", dtype=np.uint8, shape=shape_)
     try:
         for number, (row, column) in enumerate(blocks):
-            check_cancel()
-            top, left = max(0, row - edge), max(0, column - edge)
-            part = photo[top:min(frame.rows, row + size + edge), left:min(frame.columns, column + size + edge)]
-            if not part[..., 3].any():
+            if number < done:
                 continue
-            rgb = part[..., :3]
-            if abs(factor - 1) > 0.05:
-                rgb = cv2.resize(rgb, (max(32, round(rgb.shape[1] * factor)), max(32, round(rgb.shape[0] * factor))), interpolation=cv2.INTER_CUBIC)
-            prefix = f"Part {number + 1} of {len(blocks)} · " if len(blocks) > 1 else ""
-            shares = model.probabilities(rgb, check_cancel, lambda text: progress(prefix + text)).astype(np.float32)
-            joined = np.zeros((*shares.shape[1:], len(COVER)), np.float32)
-            for index, name in enumerate(names):
-                joined[..., name] += shares[index]
-            if joined.shape[:2] != part.shape[:2]:
-                joined = np.dstack([cv2.resize(joined[..., c], part.shape[1::-1], interpolation=cv2.INTER_LINEAR) for c in range(len(COVER))])
-            joined *= (part[..., 3:] > 0)
-            inner = joined[row - top:row - top + size, column - left:column - left + size]
-            cover[row:row + inner.shape[0], column:column + inner.shape[1]] = np.round(np.clip(inner, 0, 1) * 255)
+            if number > done and number % 16 == 0:
+                cover.flush()
+                state.write_text(json.dumps({"done": number}))
+            check_cancel()
+            prefix = f"Part {number + 1:,} of {len(blocks):,} · " if len(blocks) > 1 else ""
+            window = frame.window(max(0, row - edge), min(frame.rows, row + size + edge), max(0, column - edge), min(frame.columns, column + size + edge))
+            if not readable(window):
+                part = slice(row, min(row + size, frame.rows)), slice(column, min(column + size, frame.columns))
+                if photo[part][..., 3].any():
+                    found = cover_from_colour(photo[part][..., :3], photo[part][..., 3] > 0, plan, frame.window(part[0].start, part[0].stop, part[1].start, part[1].stop))
+                    cover[part] = np.moveaxis(np.round(found * 255).astype(np.uint8), 0, -1)
+                continue
+            wide, high = (max(32, round(cells * step / pixel)) for cells, step in ((window.columns, window.dx), (window.rows, window.dy)))
+            picture_ = read_photo(sources, settings, (window.west, window.south, window.east, window.north), wide, high)
+            if picture_ is not None:
+                shares = model.probabilities(picture_[..., :3], check_cancel, lambda text: progress(prefix + text)).astype(np.float32)
+                joined = np.zeros((len(COVER), high, wide), np.float32)
+                for index, name in enumerate(names):
+                    joined[name] += shares[index]
+                joined *= picture_[..., 3] > 0
+                method = cv2.INTER_AREA if wide > window.columns else cv2.INTER_LINEAR
+                joined = np.dstack([cv2.resize(layer, (window.columns, window.rows), interpolation=method) for layer in joined])
+                top, left = row - max(0, row - edge), column - max(0, column - edge)
+                inner = joined[top:top + size, left:left + size]
+                cover[row:row + inner.shape[0], column:column + inner.shape[1]] = np.round(np.clip(inner, 0, 1) * 255)
+        cover.flush()
     finally:
         model.close()
-    temporary = path.with_suffix(".tmp.npy")
-    np.save(temporary, cover)
-    temporary.replace(path)
-    return cover, record
+    cover = None                        # Windows only renames files that nobody has open.
+    unfinished.replace(path)
+    state.unlink(missing_ok=True)
+    # A large area takes gigabytes: only the results of the latest areas stay.
+    for old in sorted(folder.glob("cover-*"), key=lambda item: item.stat().st_mtime, reverse=True)[KEPT_COVERS:]:
+        try:
+            old.unlink()
+        except OSError:
+            pass                        # still open in another job
+    return np.load(path, mmap_mode="r"), record
 
 
 # ---------------------------------------------------------------- fusion
@@ -582,33 +705,48 @@ def to_srgb(values: np.ndarray) -> np.ndarray:
     return np.where(values <= 0.0031308, values * 12.92, 1.055 * values ** (1 / 2.4) - 0.055).astype(np.float32)
 
 
-def steepness(grid, frame: Frame) -> np.ndarray | None:
-    """0–1: how clearly the terrain is too steep for soil (above about 40°)."""
+def steepness(grid, frame: Frame):
+    """0–1: how clearly the terrain is too steep for soil (above about 40°), as (coarse raster, its frame) or None."""
     from .terrain import heights_at
 
     if not (grid or {}).get("tiles"):
         return None
-    coarse = Frame.over((frame.west, frame.south, frame.east, frame.north), max(1.0, frame.cell))
+    coarse = Frame.over((frame.west, frame.south, frame.east, frame.north), max(1.0, frame.cell), COARSE_CELLS)
     xs, ys = coarse.centres()
-    heights = heights_at(xs[None, :], ys[:, None], grid).astype(np.float32)
+    heights = np.concatenate([heights_at(xs[None, :], ys[r:r + 512, None], grid).astype(np.float32) for r in range(0, coarse.rows, 512)])
     if not np.isfinite(heights).any():
         return None
     heights = cv2.GaussianBlur(np.nan_to_num(heights, nan=float(np.nanmedian(heights))), (0, 0), 1.2)
     dy, dx = np.gradient(heights, coarse.dy, coarse.dx)
     steep = np.clip((np.degrees(np.arctan(np.hypot(dx, dy))) - 38) / 8, 0, 1).astype(np.float32)
-    return cv2.resize(steep, (frame.columns, frame.rows), interpolation=cv2.INTER_LINEAR) if steep.any() else None
+    return (steep, coarse) if steep.any() else None
+
+
+def densest(weight: np.ndarray, side: int):
+    """The window of at most ``side`` cells with the largest sum, as slices."""
+    rows, columns = weight.shape
+    high, wide = min(side, rows), min(side, columns)
+    total = cv2.integral(weight.astype(np.float32), sdepth=cv2.CV_64F)
+    step = max(1, side // 8)
+    choices = [(total[r + high, c + wide] - total[r, c + wide] - total[r + high, c] + total[r, c], r, c)
+               for r in range(0, rows - high + 1, step) for c in range(0, columns - wide + 1, step)]
+    _, r, c = max(choices)
+    return slice(r, r + high), slice(c, c + wide)
 
 
 def shadows(photo, plan: Plan, cover, frame: Frame):
-    """Share of building shadow per cell in the orthophoto and the sun direction that explains it."""
-    coarse = Frame.over((frame.west, frame.south, frame.east, frame.north), max(1.0, frame.cell))
+    """Building shadow in the orthophoto as (coarse raster of shares, its frame) and the sun direction that explains it."""
+    coarse = Frame.over((frame.west, frame.south, frame.east, frame.north), max(1.0, frame.cell), COARSE_CELLS)
     height = np.zeros(coarse.shape, np.float32)
     for footprint, tall in sorted(plan.buildings, key=lambda item: item[1]):
         coarse.fill(height, footprint, float(tall))
     size = (coarse.columns, coarse.rows)
     gray = cv2.resize(cv2.cvtColor(photo[..., :3], cv2.COLOR_RGB2GRAY), size, interpolation=cv2.INTER_AREA).astype(np.float32) / 255
-    hard = cv2.resize(cover[..., COVER.index("impervious")], size, interpolation=cv2.INTER_AREA) > 170
-    sun = find_sun(gray, height, hard & (height == 0), coarse.cell)
+    paved = np.concatenate([cover[r:r + BLOCK, :, COVER.index("impervious")] for r in range(0, frame.rows, BLOCK)])
+    hard = cv2.resize(paved, size, interpolation=cv2.INTER_AREA) > 170
+    # One dense part of a city is enough to find the sun.
+    window = densest(((height > 5) & (cv2.blur(hard.astype(np.float32), (9, 9)) > 0.2)).astype(np.float32), round(1200 / coarse.cell))
+    sun = find_sun(gray[window], height[window], (hard & (height == 0))[window], coarse.cell)
     if not sun:
         return None, None
     shade = cast_shadow(height, coarse.cell, sun[0], sun[1]).astype(np.float32)
@@ -617,8 +755,7 @@ def shadows(photo, plan: Plan, cover, frame: Frame):
     dark = np.clip((0.72 - gray / max(lit, 1e-3)) / 0.2, 0, 1)
     near = cv2.dilate(shade, np.ones((5, 5), np.uint8))
     shade = cv2.GaussianBlur(np.maximum(shade * 0.35, near * dark), (0, 0), 0.7)
-    return cv2.resize(shade, (frame.columns, frame.rows), interpolation=cv2.INTER_LINEAR), \
-        {"azimuth_deg": round(math.degrees(sun[0]), 1), "elevation_deg": round(math.degrees(sun[1]), 1), "contrast": round(sun[2], 3)}
+    return (shade, coarse), {"azimuth_deg": round(math.degrees(sun[0]), 1), "elevation_deg": round(math.degrees(sun[1]), 1), "contrast": round(sun[2], 3)}
 
 
 def tints(photo, labels, visible, shade, frame: Frame):
@@ -626,12 +763,17 @@ def tints(photo, labels, visible, shade, frame: Frame):
     count = len(KEYS)
     sums = np.zeros((2, count, 3))
     weights = np.zeros((2, count))
-    rows = range(0, frame.rows, BLOCK)
-    for r in rows:
-        part = slice(r, r + BLOCK)
-        colour = linear(photo[part, :, :3].astype(np.float32) / 255)
-        weight = np.where(visible[part] > 0.7, 1.0, 0.0) * (photo[part, :, 3] > 0)
-        for k, mask in enumerate((shade[part] < 0.15, shade[part] > 0.8) if shade is not None else (np.ones_like(weight, bool),)):
+    to_linear = linear(np.arange(256, dtype=np.float32) / 255)
+
+    def shade_of(part):
+        return crop(*shade, frame.window(part.start, part.stop, 0, frame.columns)) if shade is not None else None
+    strip = max(64, BLOCK * BLOCK * 4 // frame.columns)
+    for r in range(0, frame.rows, strip):
+        part = slice(r, min(r + strip, frame.rows))
+        colour = to_linear[photo[part, :, :3]]
+        weight = np.where(visible[part] > 0.7 * 255, 1.0, 0.0) * (photo[part, :, 3] > 0)
+        shaded = shade_of(part)
+        for k, mask in enumerate((shaded < 0.15, shaded > 0.8) if shade is not None else (np.ones_like(weight, bool),)):
             w = (weight * mask).ravel()
             flat = labels[part].ravel()
             weights[k] += np.bincount(flat, w, count)
@@ -647,34 +789,44 @@ def tints(photo, labels, visible, shade, frame: Frame):
         gain = np.average(nominal[grey] / np.maximum(lit[grey], 1e-3), axis=0, weights=weights[0][grey])
     reference = np.where(weights[0][:, None] > 200, lit, nominal / gain)
     reference[INDEX["sport"]] = nominal[INDEX["sport"]] / gain          # its colour is the whole point of the tint
-    tint_frame = Frame.over((frame.west, frame.south, frame.east, frame.north), max(0.5, frame.cell))
+    tint_frame = Frame.over((frame.west, frame.south, frame.east, frame.north), max(0.5, frame.cell), TINT_CELLS)
     ratio = np.zeros((*tint_frame.shape, 3), np.float32)
     share = np.zeros(tint_frame.shape, np.float32)
-    size = (tint_frame.columns, tint_frame.rows)
-    full = np.zeros((*frame.shape, 3), np.float32)
-    trust = np.zeros(frame.shape, np.float32)
+    small = np.zeros(tint_frame.shape, np.uint8)
     hard = [INDEX[key] for key in ("asphalt", "paving", "sett", "concrete")]
-    for r in rows:
-        part = slice(r, r + BLOCK)
-        colour = linear(photo[part, :, :3].astype(np.float32) / 255)
-        base = reference[labels[part]].astype(np.float32)
+    # First cell of every tint cell; strips end where a tint row ends.
+    first_rows = np.floor(np.arange(tint_frame.rows + 1) * frame.rows / tint_frame.rows).astype(int)
+    first_columns = np.floor(np.arange(tint_frame.columns) * frame.columns / tint_frame.columns).astype(int)
+    tall = max(1, int(strip * tint_frame.rows / frame.rows))
+    for row in range(0, tint_frame.rows, tall):
+        last = min(row + tall, tint_frame.rows)
+        part = slice(first_rows[row], first_rows[last])
+        colour, names = to_linear[photo[part, :, :3]], labels[part]
+        base = reference[names].astype(np.float32)
         if shade is not None:
-            s = shade[part][..., None]
-            base = base * (1 - s) + np.minimum(dark[labels[part]].astype(np.float32), base) * s
+            s = shade_of(part)[..., None]
+            base = base * (1 - s) + np.minimum(dark[names].astype(np.float32), base) * s
         value = colour / np.maximum(base, 1e-3)
         level = value.mean(axis=2)
         # Trees throw shadows too, and cars leave rims: far too dark or bright cells say nothing about the ground.
-        sport = labels[part] == INDEX["sport"]
+        sport = names == INDEX["sport"]
         # Pavement is grey: a distinct colour on it belongs to a vehicle, a container or a building site.
         colourful = (value.max(axis=2) - value.min(axis=2)) / np.maximum(level, 1e-3)
-        foreign = np.where(np.isin(labels[part], hard), np.clip((colourful - 0.2) * 6, 0, 1), 0)
-        trust[part] = visible[part] * (photo[part, :, 3] > 0) * np.where(
-            sport, 1, np.clip((level - 0.45) * 5, 0, 1) * np.clip((2.4 - level) * 3, 0, 1) * (1 - foreign))
-        full[part] = np.clip(value, 0, 4) * trust[part][..., None]
-    ratio = cv2.resize(full, size, interpolation=cv2.INTER_AREA)
-    share = cv2.resize(trust, size, interpolation=cv2.INTER_AREA)
+        foreign = np.where(np.isin(names, hard), np.clip((colourful - 0.2) * 6, 0, 1), 0)
+        trust = (visible[part] / 255 * (photo[part, :, 3] > 0) * np.where(
+            sport, 1, np.clip((level - 0.45) * 5, 0, 1) * np.clip((2.4 - level) * 3, 0, 1) * (1 - foreign))).astype(np.float32)
+        starts = first_rows[row:last] - part.start
+
+        def average(image):
+            total = np.add.reduceat(np.add.reduceat(image, starts, axis=0), first_columns, axis=1)
+            count_ = np.diff(np.append(starts, part.stop - part.start))[:, None] * np.diff(np.append(first_columns, frame.columns))[None]
+            return total / (count_[..., None] if image.ndim == 3 else count_)
+        ratio[row:last] = average(np.clip(value, 0, 4) * trust[..., None])
+        share[row:last] = average(trust)
+        middle = np.clip(((np.arange(tint_frame.columns) + 0.5) * frame.columns / tint_frame.columns).astype(int), 0, frame.columns - 1)
+        lines = np.clip(((np.arange(row, last) + 0.5) * frame.rows / tint_frame.rows).astype(int), 0, frame.rows - 1)
+        small[row:last] = labels[lines[:, None], middle[None]]
     # Per material, so that a dark road does not darken the pavement beside it.
-    small = cv2.resize(labels, size, interpolation=cv2.INTER_NEAREST)
     result = np.ones((*tint_frame.shape, 3), np.float32)
     sigma = 0.9 / tint_frame.cell
     for index in np.unique(small):
@@ -701,7 +853,8 @@ def picture(ground: Ground, longest: int = 2400) -> np.ndarray:
     frame = ground.frame
     factor = min(1.0, longest / max(frame.shape))
     size = max(1, round(frame.columns * factor)), max(1, round(frame.rows * factor))
-    image = cv2.resize(palette[ground.labels], size, interpolation=cv2.INTER_AREA)
+    step = max(1, int(1 / factor / 2))
+    image = cv2.resize(palette[ground.labels[step // 2::step, step // 2::step]], size, interpolation=cv2.INTER_AREA)
     small = Frame(frame.west, frame.south, frame.east, frame.north, *size)
     for footprint, _ in ground.plan.buildings:
         small.fill(image, footprint, (38, 40, 44), smooth=True)
@@ -711,27 +864,25 @@ def picture(ground: Ground, longest: int = 2400) -> np.ndarray:
 GROUND_OPTIONS = {"device": "auto", "cell": 0.2}
 
 
-def understand(project: Project, grid, data, bounds, options: dict, check_cancel, progress, votes: dict | None = None) -> Ground:
-    from .orthophoto import photo_sources, read_photo
+def understand(project: Project, grid, data, bounds, options: dict, check_cancel, progress, votes: dict | None = None,
+               plan: Plan | None = None) -> Ground:
+    from .orthophoto import photo_raster, photo_sources
 
     settings = project.settings()
     options = {**GROUND_OPTIONS, **options}
-    frame = Frame.over(bounds, options["cell"])
+    frame = Frame.over(bounds, options["cell"], cell_limit())
     progress("Reading the map and the buildings")
-    plan = plan_ground(project, data, bounds, votes)
+    plan = plan if plan is not None else plan_ground(project, data, bounds, votes)
     sources = photo_sources(project, settings)
-    progress("Reading the orthophoto")
-    photo = read_photo(sources, settings, bounds, frame.columns, frame.rows) if sources else None
+    photo = photo_raster(sources, settings, frame, check_cancel, lambda share: progress(f"Reading the orthophoto · {share:.0%}"))
     report = {"cell_m": round(frame.cell, 3), "sources": []}
-    if photo is None:
-        photo = np.zeros((*frame.shape, 4), np.uint8)
+    if not photo[..., 3].any():
         cover = np.zeros((*frame.shape, len(COVER)), np.uint8)
     else:
-        key = hashlib.sha256(json.dumps([CACHE_VERSION, landcover.MODEL_ID, [str(item[0].name) for item in sources], list(map(float, bounds)),
-                                         frame.shape, settings["crs"], settings["origin"]]).encode()).hexdigest()[:24]
-        cover, record = land_cover(project, frame, photo, plan, options, key, check_cancel, progress)
+        cover, record = land_cover(project, frame, photo, sources, plan, options, check_cancel, progress)
         report["land_cover"] = record
         report["sources"].append("orthophoto")
+        report["orthophoto_m"] = round(min(item[2] for item in sources), 2)
     check_cancel()
     progress("Combining photo, map, buildings and terrain")
     shade, sun = shadows(photo, plan, cover, frame) if photo[..., 3].any() and plan.buildings else (None, None)
@@ -740,25 +891,28 @@ def understand(project: Project, grid, data, bounds, options: dict, check_cancel
     zones, mapped, near = paint_plan(plan, frame)
     steep = steepness(grid, frame)
     table = split_table()
-    labels, origin = np.zeros(frame.shape, np.uint8), np.zeros(frame.shape, np.uint8)
-    visible = np.zeros(frame.shape, np.float32)
-    # Small vehicles hide the street as well; found once for the whole picture in blocks.
+    labels, origin, visible = (np.zeros(frame.shape, np.uint8) for _ in range(3))
+
+    # Small vehicles hide the street as well; found in the same blocks.
     def work(corner):
         r, c = corner
         check_cancel()
         top, left = max(0, r - MARGIN), max(0, c - MARGIN)
         part = slice(top, min(frame.rows, r + BLOCK + MARGIN)), slice(left, min(frame.columns, c + BLOCK + MARGIN))
-        rgb = photo[part][..., :3]
-        cars = cars_mask(rgb, cover[part][..., COVER.index("impervious")] / 255.0, frame.cell).astype(np.float32)
-        found = fuse(rgb, cover[part], zones[part], mapped[part], near[part], cars, steep[part] if steep is not None else None,
-                     frame.cell, table)
+        rgb, seen = photo[part][..., :3], np.asarray(cover[part])
+        cars = cars_mask(rgb, seen[..., COVER.index("impervious")] / 255.0, frame.cell).astype(np.float32)
+        slope = crop(*steep, frame.window(part[0].start, part[0].stop, part[1].start, part[1].stop)) if steep is not None else None
+        found = fuse(rgb, seen, zones[part], mapped[part], near[part], cars, slope, frame.cell, table)
         inner = slice(r - top, r - top + BLOCK), slice(c - left, c - left + BLOCK)
         outer = slice(r, r + BLOCK), slice(c, c + BLOCK)
-        labels[outer], origin[outer], visible[outer] = (value[inner] for value in found)
+        labels[outer], origin[outer] = found[0][inner], found[1][inner]
+        visible[outer] = np.round(found[2][inner] * 255)
     corners = [(r, c) for r in range(0, frame.rows, BLOCK) for c in range(0, frame.columns, BLOCK)]
-    with ThreadPoolExecutor(max_workers=min(4, os.cpu_count() or 1)) as pool:
+    # Every block needs about 1.5 GB while it is worked on.
+    workers = int(np.clip((memory() or (0, 8e9))[1] / 2.5e9, 1, min(8, os.cpu_count() or 1)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         for number, _ in enumerate(pool.map(work, corners)):
-            progress(f"Combining photo, map, buildings and terrain · {number + 1} of {len(corners)}")
+            progress(f"Combining photo, map, buildings and terrain · {number + 1:,} of {len(corners):,}")
     check_cancel()
     progress("Measuring the colours of the ground")
     tint_frame, tint, colors = tints(photo, labels, visible, shade, frame)

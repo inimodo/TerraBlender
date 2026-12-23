@@ -457,3 +457,19 @@
   - Kerb height, rail profile, sleepers and marking patterns are usual dimensions. Road widths without a map tag are assumed.
   - The test area only has coarse elevation data (about 26 m), so its small-scale relief is not real detail.
 - **Next:** run on the GPU computer, compare 1,024 and 2,048 px materials, check more areas (old town, countryside), grass and plants as geometry, roof materials with the same method.
+
+## 2026-12-23 — Terrain generation for large areas
+
+- **Reported error:** terrain generation stopped with `Unable to allocate 5.53 GiB for an array with shape (38528, 38528)`. For a project area of roughly 700 km² the ground cells are several metres wide, and the land-cover step enlarged each block of them back to 20 cm pixels. One block needed more than 80 GB.
+- **Recognition** (`ground.py`, `landcover.py`, `orthophoto.py`): the model now reads the original orthophoto in pictures of about 2,000 pixels per side, whatever the area. Very large areas are read at up to 0.4 m per pixel (CPU: 0.6 m). Finished blocks are kept, so an interrupted run continues. Less free graphics memory leads to smaller batches instead of a failure. Where an orthophoto has pixels of more than 2 m, its colours are used and the report says so; on real data the model agreed with its 20 cm reading in only 36–46 % of the places at 3.4 m. The finest orthophoto wins where several overlap.
+- **Limits:** up to 250 million ground cells with 64 GB of memory (before 60 million; computers with less memory keep 60 or 120 million). Shadows, steepness and colours are computed in strips or on limited rasters. Mask sizes follow the cell size and a total budget.
+- **Plan change:** kerbs, rails and markings are only built for areas up to 30 km²; larger terrains show streets as materials. The panel states cell size and this limit before generation, the report afterwards.
+- **Faster:** road areas of a city are joined in tiles on all cores; chunks are written in parallel (15 s to 6 s for 16 chunks, identical files); Blender loads each picture once and copies finished shaders (80 chunks: about 190 s to 7 s, node trees compared and identical).
+- Out-of-memory errors now say what to do (`jobs.py`).
+- Files: `ground.py`, `landcover.py`, `orthophoto.py`, `ground_layers.py`, `ground_mesh.py`, `game_terrain.py`, `blender_worker.py`, `terrain_panel.py`, `jobs.py`, `system.py`, `tests/test_ground.py`, README.
+- **Tests:** 99 passed, 1 skipped; pyflakes clean. New tests cover block sizes and alignment, continuing after an interruption, coarse orthophotos, size limits, tiled road areas, streets divided among chunks, and the panel's hint.
+- **Checks** (4 CPU cores, 15 GB of memory, no GPU):
+  - A 27 × 27 km test city made of repeated Vienna data (204,000 buildings, 528,000 lines) with an orthophoto of 3.3 m: complete in 607 s before the faster road step, at most 9 GB of memory, 729 chunks. Blender file 62 s, output view 48 s.
+  - The Vienna project (530 × 450 m) with the AI models gives the same ground as before in 99.2 % of the picture.
+- **Known issues:** not tested on Windows, on a CUDA device, or with 250 million cells (this computer uses 60 million; about 25 GB are expected). The land-cover network itself was replaced by a colour rule in the 27 km test.
+- **Next:** finer orthophotos for large areas (download in parts), so that the AI model can also read a whole city.

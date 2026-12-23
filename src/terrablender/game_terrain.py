@@ -11,6 +11,8 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import os
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import cv2
@@ -28,6 +30,7 @@ from .ground_layouts import MATERIALS
 from .ground import picture, plan_ground, understand
 from .orthophoto import chunk_photo, photo_sources
 from .project import Project, write_json
+from .system import memory
 from .providers import structure_of
 from .terrain import elevation_at, heights_at, load_grid, source_lists
 
@@ -45,6 +48,9 @@ ENGINES = {"ai": "AI models", "layout": "Computed (no AI)"}
 TEXTURE_SIZES = (512, 1024, 2048, 4096)
 MAX_VERTICES = 8_000_000
 MAX_CHUNKS = 1024
+# Kerbs, rails and markings of a larger area would need more geometry than the rest of the scene together.
+STREET_KM2 = 30.0
+COARSE_CELL_M = 0.45                    # larger ground cells no longer show paths and kerbs sharply
 PREVIEW_PX = 512
 SCALE_RANGE = 0.01, 1000.0
 
@@ -388,10 +394,13 @@ class Painter:
 def ground_surface(project: Project, raw, data, bounds, options: dict, check_cancel, progress) -> dict:
     """What the ground is made of and the materials for it: see ``ground``, ``street_ground`` and ``ground_materials``."""
     seen = {"votes": {}, "patches": {}, "note": ""}
+    progress("Reading the map and the buildings")
+    plan = plan_ground(project, data, bounds)
     if options["street_photos"]:
         progress("Looking at the pavement in the street photos")
-        seen = street_ground.look(project, raw, plan_ground(project, data, bounds), options, check_cancel, progress)
-    ground = understand(project, raw, data, bounds, {"device": options["device"]}, check_cancel, progress, seen["votes"])
+        seen = street_ground.look(project, raw, plan, options, check_cancel, progress)
+        plan.vote(seen["votes"])
+    ground = understand(project, raw, data, bounds, {"device": options["device"]}, check_cancel, progress, seen["votes"], plan)
     ground.report["street_photos"] = seen["note"]
     keys = [key for key in ground.report["materials"]]
     if options["kerbs"] and ground.plan.kerbed is not None and "kerb" not in keys:
@@ -459,21 +468,29 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
     if filled:
         notes.append(f"{filled:.1%} of the area had no elevation data and was interpolated")
     normals = lattice.normals()
-    surface, streets, tracks, marks, marks_tree, maps = None, None, None, [], None, {}
+    size_km2 = plan["width"] * plan["height"] / 1e6
+    kerbs = options["kerbs"] and size_km2 <= STREET_KM2
+    surface, streets, pieces, tracks, marks, marks_tree, maps = None, None, {}, None, [], None, {}
     if options["surface"] == "ground":
-        surface = ground_surface(project, raw, data, bounds, options, check_cancel, progress)
+        surface = ground_surface(project, raw, data, bounds, {**options, "kerbs": kerbs}, check_cancel, progress)
         maps = {key: ground_materials.load_maps(project, record) for key, record in surface["materials"].items()}
         street_plan = surface["ground"].plan
         remarks = [surface["ground"].report.get("land_cover", {}).get("note")]
         remarks += [item.get("note") and f"Computed materials instead of AI: {item['note']}" for item in surface["materials"].values()]
         notes += list(dict.fromkeys(remark for remark in remarks if remark))
+        cell = surface["ground"].report["cell_m"]
+        if cell > COARSE_CELL_M:
+            notes.append(f"Large area: the ground materials have a resolution of {cell:.1f} m. A smaller project area gives sharper borders")
         if "orthophoto" not in surface["ground"].report["sources"]:
             notes.append("No orthophoto in the project: the ground follows the map data")
     else:
         street_plan = plan_ground(project, data, bounds)
-    if options["kerbs"]:
+    if options["kerbs"] and not kerbs:
+        notes.append(f"No kerbs, rails and markings: they are built for areas up to {STREET_KM2:.0f} km², this one has {size_km2:,.0f} km²")
+    elif kerbs:
         progress("Cutting kerbs into the terrain")
         streets = ground_mesh.Streets.of(street_plan)
+        pieces = streets.divide(bounds, plan["columns"], plan["rows"]) if streets else {}
         marks = ground_mesh.marking_shapes(data, street_plan, streets)
         marks_tree = shapely.STRtree(marks) if marks else None
         tracks = ground_mesh.Tracks(street_plan)
@@ -484,57 +501,73 @@ def generate(project: Project, directory: Path, options: dict, check_cancel, pro
     if painter and not painter.items:
         notes.append("No map data in the project: plain material used")
         painter = None
+    mask_m = ground_layers.mask_size(surface["ground"]) if surface else 0
     grids, chunks = [], []
     nx, ny = plan["cells_x"], plan["cells_y"]
     count = plan["columns"] * plan["rows"]
     source = "Elevation raster, processed by the terrain tool" if tiles else "Flat plane (no elevation data)"
-    for row in range(plan["rows"]):
-        for column in range(plan["columns"]):
-            check_cancel()
-            number = row * plan["columns"] + column
-            if number % 4 == 0:
-                progress(f"Writing chunk {number + 1} of {count}")
-            window = slice(row * ny, (row + 1) * ny + 1), slice(column * nx, (column + 1) * nx + 1)
-            xs, ys, heights = lattice.xs[window[1]], lattice.ys[window[0]], lattice.heights[window]
-            local = [float(xs[0]), float(ys[-1]), float(xs[-1]), float(ys[0])]
-            name = f"chunk-{column:02d}-{row:02d}"
-            folder = directory / name
-            folder.mkdir(exist_ok=True)
-            builder = ground_mesh.Builder()
-            shaped = ground_mesh.Surface(xs, ys, heights, normals[window])
-            heights = ground_mesh.ground_faces(builder, xs, ys, shaped, streets)
-            if tracks:
-                top = ground_mesh.Surface(xs, ys, heights, normals[window])
-                tracks.build(builder, local, top.z)
-                ground_mesh.marking_faces(builder, marks, marks_tree, local, top.z)
-            np.save(folder / "elevation.npy", heights)
-            np.savez(folder / "terrain.npz", **builder.arrays())
-            layers = ground_layers.chunk_layers(surface["ground"], local) if surface else None
-            texture = ground_layers.bake(layers, maps, local, options["texture_px"]) if layers else chunk_photo(photos, settings, local, options["texture_px"]) if photos else \
-                painter.paint(local, options["texture_px"]) if painter else None
-            files = {}
-            if texture is not None:
-                Image.fromarray(texture).save(folder / "surface.png", compress_level=3)
-                files = {"texture": f"{name}/surface.png"}
-                if max(texture.shape[:2]) > PREVIEW_PX:
-                    small = Image.fromarray(texture)
-                    small.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.Resampling.LANCZOS)
-                    small.save(folder / "preview.png")
-                    files["preview_texture"] = f"{name}/preview.png"
-            if layers:
-                files["layers"] = ground_layers.save_layers(folder, layers)
-                files["layers"].update(tint=f"{name}/tint.png", masks=[f"{name}/{mask}" for mask in files["layers"]["masks"]])
-            grids.append({"bounds": local, "elevation": f"{name}/elevation.npy", "mesh": f"{name}/terrain.npz",
-                          "sampling": "vertex", "has_elevation": True, "measured": bool(tiles),
-                          "spacing": [plan["dx"], plan["dy"]], "texture": None, **files})
-            chunks.append({"name": f"Terrain {column:02d}-{row:02d}" if count > 1 else "Terrain",
-                           "mesh": str(folder / "terrain.npz"), "origin": [local[0], local[1], 0.0],
-                           "texture": str(folder / "surface.png") if texture is not None else None,
-                           "bounds": local, "layers": {**files["layers"], "tint": str(directory / files["layers"]["tint"]),
-                                                       "masks": [str(directory / mask) for mask in files["layers"]["masks"]]}
-                           if layers else None,
-                           "sources": source_lists((project.state("terrain") or {"sources": {}})["sources"]),
-                           "spacing": [plan["dx"], plan["dy"]], "elevation_source": source})
+    terrain_sources = source_lists((project.state("terrain") or {"sources": {}})["sources"])
+
+    def write_chunk(position):
+        row, column = position
+        check_cancel()
+        window = slice(row * ny, (row + 1) * ny + 1), slice(column * nx, (column + 1) * nx + 1)
+        xs, ys, heights = lattice.xs[window[1]], lattice.ys[window[0]], lattice.heights[window]
+        local = [float(xs[0]), float(ys[-1]), float(xs[-1]), float(ys[0])]
+        name = f"chunk-{column:02d}-{row:02d}"
+        folder = directory / name
+        folder.mkdir(exist_ok=True)
+        builder = ground_mesh.Builder()
+        shaped = ground_mesh.Surface(xs, ys, heights, normals[window])
+        heights = ground_mesh.ground_faces(builder, xs, ys, shaped, pieces.get((column, row)))
+        if tracks:
+            top = ground_mesh.Surface(xs, ys, heights, normals[window])
+            tracks.build(builder, local, top.z)
+            ground_mesh.marking_faces(builder, marks, marks_tree, local, top.z)
+        np.save(folder / "elevation.npy", heights)
+        np.savez(folder / "terrain.npz", **builder.arrays())
+        layers = ground_layers.chunk_layers(surface["ground"], local, mask_m) if surface else None
+        texture = ground_layers.bake(layers, maps, local, options["texture_px"]) if layers else chunk_photo(photos, settings, local, options["texture_px"]) if photos else \
+            painter.paint(local, options["texture_px"]) if painter else None
+        files = {}
+        if texture is not None:
+            Image.fromarray(texture).save(folder / "surface.png", compress_level=3)
+            files = {"texture": f"{name}/surface.png"}
+            if max(texture.shape[:2]) > PREVIEW_PX:
+                small = Image.fromarray(texture)
+                small.thumbnail((PREVIEW_PX, PREVIEW_PX), Image.Resampling.LANCZOS)
+                small.save(folder / "preview.png")
+                files["preview_texture"] = f"{name}/preview.png"
+        if layers:
+            files["layers"] = ground_layers.save_layers(folder, layers)
+            files["layers"].update(tint=f"{name}/tint.png", masks=[f"{name}/{mask}" for mask in files["layers"]["masks"]])
+        grid = {"bounds": local, "elevation": f"{name}/elevation.npy", "mesh": f"{name}/terrain.npz",
+                "sampling": "vertex", "has_elevation": True, "measured": bool(tiles),
+                "spacing": [plan["dx"], plan["dy"]], "texture": None, **files}
+        chunk = {"name": f"Terrain {column:02d}-{row:02d}" if count > 1 else "Terrain",
+                 "mesh": str(folder / "terrain.npz"), "origin": [local[0], local[1], 0.0],
+                 "texture": str(folder / "surface.png") if texture is not None else None,
+                 "bounds": local, "layers": {**files["layers"], "tint": str(directory / files["layers"]["tint"]),
+                                             "masks": [str(directory / mask) for mask in files["layers"]["masks"]]}
+                 if layers else None,
+                 "sources": terrain_sources,
+                 "spacing": [plan["dx"], plan["dy"]], "elevation_source": source}
+        return grid, chunk
+    # Every chunk stands alone, and nearly all the work happens outside Python's lock.
+    workers = int(np.clip((memory() or (0, 4e9))[1] / 1e9, 1, min(8, os.cpu_count() or 1)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        positions = [(row, column) for row in range(plan["rows"]) for column in range(plan["columns"])]
+        futures = [pool.submit(write_chunk, position) for position in positions]
+        try:
+            for number, future in enumerate(futures):
+                if number % 4 == 0:
+                    progress(f"Writing chunk {number + 1} of {count}")
+                grid, chunk = future.result()
+                grids.append(grid)
+                chunks.append(chunk)
+        except BaseException:
+            pool.shutdown(cancel_futures=True)
+            raise
     materials = {key: {"tile_m": record["tile_m"], "relief_m": record["relief_m"], "size": record["size"], "path": record["path"]}
                  for key, record in surface["materials"].items()} if surface else {}
     write_json(directory / "grid.json", {"version": 2, "tiles": grids, "materials": materials})

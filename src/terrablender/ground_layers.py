@@ -17,7 +17,8 @@ from .ground import KEYS, Frame, Ground, linear, to_srgb
 from .ground_layouts import MATERIALS
 
 MAX_LAYERS = 8
-MASK_M, MAX_MASK_PX, TINT_M = 0.1, 2048, 0.5
+MASK_M, MAX_MASK_PX, TINT_M, MAX_TINT_PX = 0.1, 2048, 0.5, 512
+MASK_BUDGET = 400e6                      # mask pixels of the whole terrain, so that a graphics card can hold them
 HEIGHT_SHARE, BLEND = 0.35, 0.18         # influence of the relief on the border and the width of the transition
 TINT_RANGE = 2.0                         # 8-bit values 0–255 stand for factors 0–2
 SIMILAR = {"meadow": "grass", "grass": "meadow", "planting": "meadow", "forest_floor": "soil", "field": "soil", "soil": "gravel",
@@ -51,10 +52,16 @@ def chosen_layers(labels: np.ndarray) -> tuple[list[str], np.ndarray]:
     return [KEYS[i] for i in kept], table[labels].astype(np.uint8)
 
 
-def chunk_layers(ground: Ground, bounds) -> dict:
+def mask_size(ground: Ground) -> float:
+    """Metres per mask pixel: 10 cm, coarser when the ground raster is coarse or the terrain is large."""
+    frame = ground.frame
+    return max(MASK_M, frame.cell / 2, ((frame.east - frame.west) * (frame.north - frame.south) / MASK_BUDGET) ** 0.5)
+
+
+def chunk_layers(ground: Ground, bounds, mask_m: float = MASK_M) -> dict:
     """{"keys", "weights" (rows, columns, layers) uint8, "tint" uint8} of the area ``bounds``."""
     west, south, east, north = bounds
-    width, height = (int(np.clip(round(side / MASK_M), 16, MAX_MASK_PX)) for side in (east - west, north - south))
+    width, height = (int(np.clip(round(side / mask_m), 16, MAX_MASK_PX)) for side in (east - west, north - south))
     margin = 1.5
     wide = (west - margin, south - margin, east + margin, north + margin)
     frame = ground.frame
@@ -69,7 +76,7 @@ def chunk_layers(ground: Ground, bounds) -> dict:
         sigma = max(0.55, (0.1 + 0.6 * MATERIALS[key].soft_m) / part.cell)
         weights[..., layer] = resample(cv2.GaussianBlur(mask, (0, 0), sigma, borderType=cv2.BORDER_REPLICATE), part, bounds, width, height)
     weights /= np.maximum(weights.sum(axis=2, keepdims=True), 1e-6)
-    size = max(4, round((east - west) / TINT_M)), max(4, round((north - south) / TINT_M))
+    size = tuple(int(np.clip(round(side / max(TINT_M, ground.tint_frame.cell)), 4, MAX_TINT_PX)) for side in (east - west, north - south))
     tint = np.dstack([resample(ground.tint[..., c], ground.tint_frame, bounds, *size) for c in range(3)])
     return {"keys": keys, "weights": np.round(weights * 255).astype(np.uint8), "tint": np.round(np.clip(tint / TINT_RANGE, 0, 1) * 255).astype(np.uint8)}
 

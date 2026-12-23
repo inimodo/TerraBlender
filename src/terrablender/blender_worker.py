@@ -240,28 +240,42 @@ class Nodes:
             self.put(node.inputs["Scale"], scale)
         return node.outputs[0]
 
-    def image(self, path, data, vector=None, extension="REPEAT"):
+    def image(self, path, data, vector=None, extension="REPEAT", name=None):
         node = self.add("ShaderNodeTexImage", extension=extension)
+        node.image = packed_image(path, data)
+        if name:
+            node.name = name
+        if vector is not None:
+            self.put(node.inputs["Vector"], vector)
+        return node.outputs["Color"], node.outputs["Alpha"]
+
+    def mapped(self, vector, scale, offset, name=None):
+        node = self.add("ShaderNodeMapping")
+        self.put(node.inputs["Vector"], vector)
+        place(node, scale, offset)
+        if name:
+            node.name = name
+        return node.outputs[0]
+
+    def mix(self, factor, a, b):
+        return self.vector("ADD", self.vector("SCALE", a, scale=self.math("SUBTRACT", 1.0, factor)), self.vector("SCALE", b, scale=factor))
+
+
+def place(node, scale, offset):
+    node.inputs["Location"].default_value = (*offset, 0)
+    node.inputs["Scale"].default_value = (*scale, 1)
+
+
+def packed_image(path, data, loaded={}):
+    """An image stored in the scene. Changing its settings decodes it again, so every file is loaded once."""
+    if path not in loaded:
         image = bpy.data.images.load(path, check_existing=True)
         image.alpha_mode = "CHANNEL_PACKED"
         image.colorspace_settings.name = "Non-Color" if data else "sRGB"
         if not image.packed_file:
             image.pack()
-        node.image = image
-        if vector is not None:
-            self.put(node.inputs["Vector"], vector)
-        return node.outputs["Color"], node.outputs["Alpha"]
-
-    def mapped(self, vector, scale, offset, turn=0.0):
-        node = self.add("ShaderNodeMapping")
-        self.put(node.inputs["Vector"], vector)
-        node.inputs["Location"].default_value = (*offset, 0)
-        node.inputs["Rotation"].default_value = (0, 0, turn)
-        node.inputs["Scale"].default_value = (*scale, 1)
-        return node.outputs[0]
-
-    def mix(self, factor, a, b):
-        return self.vector("ADD", self.vector("SCALE", a, scale=self.math("SUBTRACT", 1.0, factor)), self.vector("SCALE", b, scale=factor))
+        loaded[path] = image
+    return loaded[path]
 
 
 def tile_images(entry):
@@ -280,35 +294,62 @@ def finish_surface(nodes, material, color, normal, roughness):
         nodes.put(shader.inputs["Normal"], bump.outputs[0])
 
 
-def ground_material(name, terrain, library):
-    """The chunk's materials, combined by its masks and the relief of each material."""
+def ground_places(terrain, library):
+    """Scale and offset of each texture mapping in a chunk, by node name: patterns continue across chunk borders."""
+    west, south, east, north = terrain["bounds"]
+    result = {"Patches": ((east - west, north - south), (west, south))}
+    for key in terrain["layers"]["keys"]:
+        tile = library[key]["tile_m"]
+        scale = (east - west) / tile, (north - south) / tile
+        result[key] = scale, (west / tile % 1, south / tile % 1)
+        result[f"{key} shifted"] = scale, ((west / tile + 0.37) % 1, (south / tile + 0.61) % 1)
+    return result
+
+
+def ground_material(name, terrain, library, finished):
+    """The chunk's materials, combined by its masks and the relief of each material.
+
+    Chunks with the same materials have the same nodes: ``finished`` keeps one of each kind, and a copy only needs its
+    own masks and offsets. Building every node again takes minutes for a city."""
+    layers, places = terrain["layers"], ground_places(terrain, library)
+    kind = (*layers["keys"], len(layers["masks"]))
+    if kind in finished:
+        material = finished[kind].copy()
+        material.name = name
+        nodes = material.node_tree.nodes
+        for number, path in enumerate(layers["masks"]):
+            nodes[f"Mask {number + 1}"].image = packed_image(path, True)
+        nodes["Tint"].image = packed_image(layers["tint"], True)
+        for label, (scale, offset) in places.items():
+            if label in nodes:
+                place(nodes[label], scale, offset)
+        return material
     material = make_material(name, COLORS["terrain"], "terrain")
     material["terrablender_layers"] = json.dumps(terrain["layers"]["keys"])
-    nodes, layers = Nodes(material), terrain["layers"]
-    west, south, east, north = terrain["bounds"]
+    finished[kind] = material
+    nodes = Nodes(material)
     uv = nodes.add("ShaderNodeUVMap", uv_map="UVMap").outputs[0]
     weights = []
     for number, path in enumerate(layers["masks"]):
-        color, alpha = nodes.image(path, True, uv, "EXTEND")
+        color, alpha = nodes.image(path, True, uv, "EXTEND", f"Mask {number + 1}")
         split = nodes.add("ShaderNodeSeparateColor")
         nodes.put(split.inputs[0], color)
         weights += [*split.outputs[:3], alpha]
     noise = nodes.add("ShaderNodeTexNoise", noise_dimensions="2D")
-    nodes.put(noise.inputs["Vector"], nodes.mapped(uv, (east - west, north - south), (west, south)))
+    nodes.put(noise.inputs["Vector"], nodes.mapped(uv, *places["Patches"], "Patches"))
     noise.inputs["Scale"].default_value = 0.35
     noise.inputs["Detail"].default_value = 2.0
     patch = nodes.math("MINIMUM", nodes.math("MAXIMUM", nodes.math("MULTIPLY", nodes.math("SUBTRACT", noise.outputs[0], 0.44), 8.0), 0.0), 1.0)
     found = []
     for key, weight in zip(layers["keys"], weights):
         entry = library[key]
-        tile = entry["tile_m"]
-        place = nodes.mapped(uv, ((east - west) / tile, (north - south) / tile), (west / tile % 1, south / tile % 1))
+        where = nodes.mapped(uv, *places[key], key)
         color_file, normal_file = tile_images(entry)
-        color, height = nodes.image(color_file, False, place)
-        normal, rough = nodes.image(normal_file, True, place)
+        color, height = nodes.image(color_file, False, where)
+        normal, rough = nodes.image(normal_file, True, where)
         if entry.get("natural"):
             # A second, shifted copy in irregular patches hides the repetition.
-            other = nodes.mapped(uv, ((east - west) / tile, (north - south) / tile), ((west / tile + 0.37) % 1, (south / tile + 0.61) % 1))
+            other = nodes.mapped(uv, *places[f"{key} shifted"], f"{key} shifted")
             second, second_height = nodes.image(color_file, False, other)
             second_normal, _ = nodes.image(normal_file, True, other)
             color, normal = nodes.mix(patch, color, second), nodes.mix(patch, normal, second_normal)
@@ -333,7 +374,7 @@ def ground_material(name, terrain, library):
         color = values[0] if color is None else nodes.vector("ADD", color, values[0])
         normal = values[1] if normal is None else nodes.vector("ADD", normal, values[1])
         rough = values[2] if rough is None else nodes.math("ADD", rough, values[2])
-    tint, _ = nodes.image(layers["tint"], True, uv, "EXTEND")
+    tint, _ = nodes.image(layers["tint"], True, uv, "EXTEND", "Tint")
     color = nodes.vector("MULTIPLY", color, nodes.vector("SCALE", tint, scale=TINT_RANGE))
     finish_surface(nodes, material, color, normal, rough)
     return material
@@ -348,10 +389,10 @@ def part_material(part, library, shared):
         material = make_material("Kerb stone", "#a29f99", "terrain")
         nodes = Nodes(material)
         uv = nodes.add("ShaderNodeUVMap", uv_map="UVMap").outputs[0]
-        place = nodes.mapped(uv, (1 / entry["tile_m"],) * 2, (0, 0))
+        where = nodes.mapped(uv, (1 / entry["tile_m"],) * 2, (0, 0))
         color_file, normal_file = tile_images(entry)
-        color, _ = nodes.image(color_file, False, place)
-        _, rough = nodes.image(normal_file, True, place)
+        color, _ = nodes.image(color_file, False, where)
+        _, rough = nodes.image(normal_file, True, where)
         finish_surface(nodes, material, color, None, rough)
     else:
         label, color, rough, metal = PLAIN.get(part, ("Kerb stone", "#a29f99", 0.7, 0.0))
@@ -417,12 +458,12 @@ def build_terrain(request):
     scene.collection.children.link(collection)
     if request["geometry"].get("report"):
         collection["terrablender_report"] = json.dumps(request["geometry"]["report"], ensure_ascii=False)
-    library, shared = request["geometry"].get("materials") or {}, {}
+    library, shared, finished = request["geometry"].get("materials") or {}, {}, {}
     if library:
         collection["terrablender_ground_materials"] = json.dumps(library, ensure_ascii=False)
     for index, terrain in enumerate(request["geometry"]["tiles"]):
         if terrain.get("layers"):
-            material = ground_material(f"Ground {index + 1}", terrain, library)
+            material = ground_material(f"Ground {index + 1}", terrain, library, finished)
         else:
             material = make_material("Terrain", COLORS["terrain"], "terrain", terrain["texture"])
         name = terrain.get("name") or ("Terrain" if index == 0 else f"Terrain {index + 1}")

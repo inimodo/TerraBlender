@@ -15,7 +15,7 @@ from PIL import Image
 from pyproj import Transformer
 from rasterio.transform import from_bounds
 
-from terrablender import first_start, ground, ground_layers, ground_materials, ground_mesh, models, street_ground
+from terrablender import first_start, ground, ground_layers, ground_materials, ground_mesh, landcover, models, street_ground
 from terrablender.facades import Camera as StreetCamera
 from terrablender.geo import WGS84
 from terrablender.ground import INDEX, Frame, Plan
@@ -248,6 +248,135 @@ def add_orthophoto(project, tmp_path, monkeypatch):
     run(project)
 
 
+def fake_model(sizes, fail_at=None):
+    """Answers like the land-cover network, by colour, and notes how large its pictures are."""
+    class Model:
+        def __init__(self, *_):
+            pass
+
+        def close(self):
+            pass
+
+        def probabilities(self, rgb, check_cancel=lambda: None, progress=lambda text: None):
+            if len(sizes) == fail_at:
+                raise RuntimeError("interrupted")
+            sizes.append(rgb.shape[:2])
+            green = rgb[..., 1].astype(int) > rgb[..., 0].astype(int) + 10
+            shares = np.zeros((len(landcover.CLASSES), *rgb.shape[:2]), np.float16)
+            shares[landcover.CLASSES.index("impervious")], shares[landcover.CLASSES.index("herbaceous")] = ~green, green
+            return shares
+    return Model
+
+
+def test_large_areas_are_read_in_blocks_and_continue(world, tmp_path, monkeypatch):
+    """The model sees the original picture in pieces of limited size, however coarse the ground cells are."""
+    from terrablender.orthophoto import photo_raster, photo_sources
+
+    add_orthophoto(world, tmp_path, monkeypatch)
+    settings = world.settings()
+    sources = photo_sources(world, settings)
+    (west, south, east, north), (x, y) = sources[0][1], settings["origin"][:2]
+    west, south, east, north = west - x, south - y, east - x, north - y
+    monkeypatch.setattr(landcover, "ready", lambda device: (True, ""))
+    monkeypatch.setattr(ground, "MODEL_PX", 128)
+    monkeypatch.setattr(ground, "reading_size", lambda area, device: 0.2)
+    options = {"device": "cpu"}
+
+    def read(cell):
+        frame = Frame.over((west, south, east, north), cell)
+        photo = photo_raster(sources, settings, frame)
+        cover, record = ground.land_cover(world, frame, photo, sources, Plan(), options, lambda: None, lambda text: None)
+        assert record["read_at_m"] == 0.2
+        return np.asarray(cover), photo
+    sizes = []
+    monkeypatch.setattr(landcover, "LandCoverModel", fake_model(sizes))
+    for cell in (0.4, 3.4):
+        sizes.clear()
+        cover, photo = read(cell)
+        assert len(sizes) > 4 and max(max(size) for size in sizes) <= 128 + 2 * 96 + 3 * cell / 0.2
+        # The field lies where the picture shows it: no shift and no seams between the blocks.
+        green = photo[..., 1].astype(int) > photo[..., 0].astype(int) + 10
+        seen = cover[..., ground.COVER.index("herbaceous")] > 127
+        inside = photo[..., 3] > 0
+        assert (green == seen)[inside].mean() > 0.97 and seen[inside].mean() > 0.1
+    # A finished area is not read again; an interrupted one continues.
+    sizes.clear()
+    read(3.4)
+    assert not sizes
+    monkeypatch.setattr(landcover, "LandCoverModel", fake_model(sizes, fail_at=20))
+    with pytest.raises(RuntimeError):
+        read(0.5)
+    first = len(sizes)
+    monkeypatch.setattr(landcover, "LandCoverModel", fake_model(sizes))
+    cover, _ = read(0.5)
+    whole = np.array(cover)
+    again = len(sizes) - first
+    for path in world.file("cache/ground").glob("cover-*"):
+        path.unlink()
+    sizes.clear()
+    assert again == len_after(read, sizes, 0.5, whole) - 16
+
+
+def len_after(read, sizes, cell, expected) -> int:
+    assert np.array_equal(read(cell)[0], expected)
+    return len(sizes)
+
+
+def test_coarse_orthophotos_are_read_by_colour(world, tmp_path, monkeypatch):
+    """The model only gets pictures that show details; around them the colours decide."""
+    from terrablender.orthophoto import photo_raster, photo_sources
+
+    add_orthophoto(world, tmp_path, monkeypatch)
+    settings, sizes = world.settings(), []
+    monkeypatch.setattr(landcover, "ready", lambda device: (True, ""))
+    monkeypatch.setattr(landcover, "LandCoverModel", fake_model(sizes))
+    monkeypatch.setattr(ground, "MODEL_PX", 128)
+    path, (west, south, east, north), _, stretch = photo_sources(world, settings)[0]
+    x, y = settings["origin"][:2]
+    frame = Frame.over((west - x, south - y, east - x, north - y), 1.0)
+    whole, half = (west, south, east, north), (west, south, (west + east) / 2, north)
+    for sources, note in (([(path, whole, 4.0, stretch)], "too coarse"), ([(path, whole, 4.0, stretch), (path, half, 0.2, stretch)], "pixels of 4.0 m")):
+        photo = photo_raster(photo_sources(world, settings), settings, frame)
+        cover, record = ground.land_cover(world, frame, photo, sources, Plan(), {"device": "cpu"}, lambda: None, lambda text: None)
+        assert note in record["note"] and np.asarray(cover).any(axis=2).mean() > 0.95
+        blocks = len(sizes)
+    total = np.ceil(frame.rows / 25) * np.ceil(frame.columns / 25)
+    assert 0 < blocks < 0.85 * total        # only the half with the fine picture
+
+
+def test_road_areas_of_a_city_are_joined_in_tiles():
+    rng = np.random.default_rng(4)
+    starts = rng.uniform(0, 1000, (150, 2))
+    roads = list(shapely.buffer(shapely.linestrings(np.stack([starts, starts + rng.uniform(-200, 200, (150, 2))], axis=1)), 3))
+    for work in (ground.rounded, lambda shape: shape.buffer(4.5).difference(shape)):
+        whole, tiled = work(shapely.union_all(roads)), ground.in_tiles(roads, work, 8.0, tile=250.0)
+        assert tiled.is_valid and whole.symmetric_difference(tiled).area < 1e-4 * whole.area
+
+
+def test_sizes_follow_the_area():
+    # A city of 700 km² keeps the model's work, the masks and OpenCV's image size within limits.
+    side = 26_600.0
+    for device in ("cuda", "cpu"):
+        assert ground.reading_size(1e6, device) == landcover.GSD_M and ground.reading_size(side ** 2, device) == ground.COARSEST_M[device]
+    frame = Frame.over((0, 0, side, side), 0.2, ground.cell_limit())
+    assert frame.rows * frame.columns <= ground.cell_limit() * 1.01
+    assert max(Frame.over((0, 0, 60_000, 200), 0.2).shape) < 32_767
+    size = ground_layers.mask_size(SimpleNamespace(frame=frame))
+    assert (side / size) ** 2 <= ground_layers.MASK_BUDGET * 1.01
+    assert ground_layers.mask_size(SimpleNamespace(frame=Frame.over((0, 0, 500, 500), 0.2))) == ground_layers.MASK_M
+
+
+def test_streets_are_divided_among_the_chunks():
+    streets = ground_mesh.Streets.of(street_plan())
+    pieces = streets.divide((-50, -50, 50, 50), 2, 1)
+    assert set(pieces) == {(0, 0), (1, 0)}
+    for column, (west, east) in enumerate(((-50, 0), (0, 50))):
+        whole, part = chunk(west, east, streets), chunk(west, east, pieces[column, 0])
+        assert np.allclose(whole[2], part[2], atol=1e-6)
+        area = [np.bincount(item[0]["parts"], minlength=5)[1] for item in (whole, part)]
+        assert area[0] == area[1] > 0
+
+
 @needs_blender
 def test_ground_is_generated_from_all_sources(world, tmp_path, monkeypatch):
     from terrablender.gl_view import MeshRenderer
@@ -372,6 +501,20 @@ def test_pictures_that_do_not_join_are_not_used(tmp_path, monkeypatch):
     assert seeds == {"paving": 1, "grass": 2, "gravel": 2}
     # They are finished: the next terrain does not try again.
     assert not any(ground_materials.outdated(project, record, options) for record in records.values())
+
+
+def test_panel_warns_about_large_areas(monkeypatch):
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+    from terrablender.terrain_panel import TerrainPanel
+
+    app = QApplication.instance() or QApplication([])
+    panel = TerrainPanel()
+    settings = {"crs": "EPSG:32633", "origin": [602000.0, 5340000.0, 0.0], "game_scale": 1.0}
+    for region, warned in (([16.2, 48.1, 16.55, 48.34], True), ([16.37, 48.2, 16.38, 48.207], False)):
+        panel.set_context({**settings, "region": region}, [], None, False, True)
+        assert ("no kerbs" in panel.estimate.text()) == warned == ("3 × 3 km" in panel.estimate.text())
+    assert app
 
 
 def test_materials_are_changed_in_the_panel(tmp_path, monkeypatch):

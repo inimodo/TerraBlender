@@ -40,6 +40,86 @@ def tidy(geometry, smallest: float, tolerance: float):
     return shapely.union_all(polygons(shapely.make_valid(joined)))
 
 
+def split(geometry, bounds, columns: int, rows: int, margin: float) -> dict:
+    """A geometry cut into grid pieces that overlap by ``margin``: {(column, row): piece}, row 0 in the north.
+
+    Halving the area again and again keeps this fast for the connected street network of a whole city."""
+    west, south, east, north = bounds
+    wide, high = (east - west) / columns, (north - south) / rows
+    result = {}
+
+    def halve(piece, c0, c1, r0, r1):
+        area = shapely.box(west + c0 * wide - margin, north - r1 * high - margin, west + c1 * wide + margin, north - r0 * high + margin)
+        if not area.contains(piece):
+            piece = shapely.make_valid(piece.intersection(area))
+        if piece.is_empty:
+            return
+        if c1 - c0 == 1 and r1 - r0 == 1:
+            result[c0, r0] = piece
+        elif c1 - c0 >= r1 - r0:
+            middle = (c0 + c1) // 2
+            halve(piece, c0, middle, r0, r1)
+            halve(piece, middle, c1, r0, r1)
+        else:
+            middle = (r0 + r1) // 2
+            halve(piece, c0, c1, r0, middle)
+            halve(piece, c0, c1, middle, r1)
+    halve(geometry, 0, columns, 0, rows)
+    return result
+
+
+class Neighbourhoods:
+    """Looks up the part of a large geometry around a point."""
+
+    def __init__(self, geometry, size: float = 150.0, margin: float = 30.0):
+        self.bounds = geometry.bounds
+        self.columns, self.rows = (max(1, int((self.bounds[i + 2] - self.bounds[i]) / size)) for i in (0, 1))
+        self.pieces = split(geometry, self.bounds, self.columns, self.rows, margin)
+
+    def at(self, x: float, y: float):
+        west, south, east, north = self.bounds
+        column = int(np.clip((x - west) / max(east - west, 1e-9) * self.columns, 0, self.columns - 1))
+        row = int(np.clip((north - y) / max(north - south, 1e-9) * self.rows, 0, self.rows - 1))
+        return self.pieces.get((column, row), shapely.Polygon())
+
+
+def with_vertices(geometry, points: np.ndarray, tolerance: float = 1e-6):
+    """The polygons with an additional vertex at every point that lies on their boundary."""
+    rings, polygon_of = [], []
+    for number, part in enumerate(polygons(geometry)):
+        for ring in (part.exterior, *part.interiors):
+            rings.append(np.asarray(ring.coords)[:-1, :2])
+            polygon_of.append(number)
+    start = np.concatenate(rings)
+    end = np.concatenate([np.roll(ring, -1, axis=0) for ring in rings])
+    ring_of = np.repeat(np.arange(len(rings)), [len(ring) for ring in rings])
+    tree = shapely.STRtree(shapely.linestrings(np.stack([start, end], axis=1)))
+    point, segment = tree.query(shapely.points(points), predicate="dwithin", distance=tolerance)
+    if not len(point):
+        return geometry
+    at = points[point]
+    from_start, from_end = np.linalg.norm(at - start[segment], axis=1), np.linalg.norm(at - end[segment], axis=1)
+    # A vertex that is already there takes exactly the position of the point.
+    same = from_start <= tolerance
+    moved = start.copy()
+    moved[segment[same]] = at[same]
+    new = ~same & (from_end > tolerance)
+    order = np.lexsort((from_start[new], segment[new]))
+    positions = segment[new][order] + 1
+    xy = np.insert(moved, positions, at[new][order], axis=0)
+    ring_of = np.insert(ring_of, positions, ring_of[segment[new][order]])
+    closed = shapely.linearrings(xy, indices=ring_of)
+    first = np.concatenate([[True], np.diff(polygon_of) > 0])
+    polygon_of = np.array(polygon_of)
+    if (~first).any():
+        shells = shapely.polygons(closed[first])
+        holes = {number: closed[(polygon_of == number) & ~first] for number in np.unique(polygon_of[~first])}
+        shells = [shapely.polygons(closed[np.flatnonzero(first)[number]], holes[number]) if number in holes else shell
+                  for number, shell in enumerate(shells)]
+        return shapely.multipolygons(shells)
+    return shapely.multipolygons(shapely.polygons(closed))
+
+
 @dataclass
 class Streets:
     """Where the ground is lowered and by how much."""
@@ -67,28 +147,43 @@ class Streets:
         if not kerbless.is_empty:
             stone = stone.difference(kerbless.buffer(0.05))
             # The carriageway gets a vertex wherever a kerbstone strip ends, so that both share their edges.
-            ends = [point for part in polygons(stone) for point in shapely.get_parts(shapely.multipoints(shapely.get_coordinates(part)))]
-            ends = [point for point in ends if road.boundary.distance(point) < 1e-6]
-            road = shapely.snap(road, shapely.MultiPoint(ends), 1e-6) if ends else road
+            if not stone.is_empty:
+                road = with_vertices(road, np.unique(shapely.get_coordinates(stone), axis=0))
+        border = shapely.linestrings(segments_of(road))
+        tree = shapely.STRtree(border)
         points = []
-        for xy in plan.walks:
-            points += [part for part in shapely.get_parts(shapely.linestrings(xy).intersection(road.boundary)) if part.geom_type == "Point"]
-        walked = shapely.MultiPoint(points)
+        if plan.walks:
+            walks = np.array([shapely.linestrings(xy) for xy in plan.walks], dtype=object)
+            walk, segment = tree.query(walks, predicate="intersects")
+            met = shapely.intersection(walks[walk], border[segment])
+            points = list(met[shapely.get_type_id(met) == 0])
+        walked = shapely.STRtree(points) if points else None
+        shapely.prepare(road)
         for item in plan.crossings:
             node = shapely.Point(item["x"], item["y"])
-            if not road.contains(node) or (points and walked.distance(node) < 7):
+            if not road.contains(node) or (walked is not None and len(walked.query(node, predicate="dwithin", distance=7))):
                 continue
-            first = shapely.get_point(shapely.shortest_line(road.boundary, node), 0)
+            first = shapely.get_point(shapely.shortest_line(border[tree.nearest(node)], node), 0)
             direction = np.array([node.x - first.x, node.y - first.y])
             length = np.linalg.norm(direction)
             if length < 0.3:
                 continue
             far = np.array([node.x, node.y]) + direction / length * 15
-            other = shapely.LineString([(node.x, node.y), far]).intersection(road.boundary)
+            ray = shapely.LineString([(node.x, node.y), far])
+            hits = shapely.intersection(ray, border[tree.query(ray, predicate="intersects")])
             points.append(first)
-            if not other.is_empty:
-                points.append(shapely.get_point(shapely.shortest_line(other, node), 0))
+            if len(hits):
+                closest = hits[np.argmin(shapely.distance(hits, node))]
+                points.append(shapely.get_point(shapely.shortest_line(closest, node), 0))
         return cls(road, stone, joins, shapely.MultiPoint(points), height)
+
+    def divide(self, bounds, columns: int, rows: int) -> dict:
+        """The streets of every chunk, each a little larger than the chunk: {(column, row): Streets}."""
+        found = [split(item, bounds, columns, rows, 8.0) if not item.is_empty else {}
+                 for item in (self.road, self.stone, self.joins, self.ramps)]
+        nothing = shapely.Polygon(), shapely.Polygon(), shapely.LineString(), shapely.MultiPoint()
+        return {key: Streets(road, *(parts.get(key, empty) for parts, empty in zip(found[1:], nothing[1:])), self.height)
+                for key, road in found[0].items()}
 
     def near(self, bounds, margin=6.0) -> "Streets | None":
         area = shapely.box(*bounds).buffer(margin, join_style="mitre")
@@ -387,6 +482,7 @@ def marking_shapes(data, plan, streets: Streets | None) -> list:
     if road is None or road.is_empty:
         return result
     shapely.prepare(road)
+    around = Neighbourhoods(road)
     lines = [line for line in data.lines if line["category"] == "road" and on_ground(line["tags"])]
     axes = [shapely.linestrings(line["xy"]) for line in lines]
     tree = shapely.STRtree(axes) if axes else None
@@ -407,7 +503,7 @@ def marking_shapes(data, plan, streets: Streets | None) -> list:
         way = (b - a) / max(np.linalg.norm(b - a), 1e-9)
         side = np.array([-way[1], way[0]])
         middle = np.array([node.x, node.y])
-        across = shapely.LineString([middle - side * 14, middle + side * 14]).intersection(road)
+        across = shapely.LineString([middle - side * 14, middle + side * 14]).intersection(around.at(node.x, node.y))
         across = next((part for part in shapely.get_parts(across) if part.distance(node) < 0.01), None)
         if across is None or not 2.5 < across.length < 26:
             continue
@@ -422,7 +518,8 @@ def marking_shapes(data, plan, streets: Streets | None) -> list:
             key = tuple(np.round(point[:2], 1))
             ends[key] = ends.get(key, 0) + 1
     joints = [shapely.Point(key).buffer(9) for key, count in ends.items() if count > 2]
-    free = shapely.union_all(joints + [node.buffer(4) for node in crossings]) if joints or crossings else shapely.Polygon()
+    keep_free = np.array(joints + [node.buffer(4) for node in crossings], dtype=object)
+    free = shapely.STRtree(keep_free) if len(keep_free) else None
     for line, axis in zip(lines, axes):
         tags = line["tags"]
         try:
@@ -436,7 +533,9 @@ def marking_shapes(data, plan, streets: Streets | None) -> list:
         for number in range(1, min(lanes, 8)):
             offset = (number / lanes - 0.5) * line["width"]
             path = axis.parallel_offset(abs(offset), "left" if offset > 0 else "right") if abs(offset) > 0.05 else axis
-            for piece in shapely.get_parts(path.difference(free)):
+            if free is not None:
+                path = path.difference(shapely.union_all(keep_free[free.query(path)]))
+            for piece in shapely.get_parts(path):
                 if piece.geom_type != "LineString" or piece.length < 4:
                     continue
                 for start in np.arange(0.5, piece.length - 3, 7.5):

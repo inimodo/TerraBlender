@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 import numpy as np
 from pyproj import CRS, Geod, Transformer
-from shapely import force_2d, make_valid, transform
+from shapely import force_2d, get_dimensions, make_valid, transform
 from shapely.geometry import MultiPolygon, Polygon, box
 from shapely.ops import unary_union
 
@@ -93,8 +93,28 @@ def polygonal(geometry) -> Polygon | MultiPolygon:
     return Polygon()
 
 
+def simple_parts(geometry) -> list:
+    """The points, lines and polygons a geometry consists of, however they are nested."""
+    if hasattr(geometry, "geoms"):
+        return [part for item in geometry.geoms for part in simple_parts(item)]
+    return [] if geometry.is_empty else [geometry]
+
+
 def polygons(geometry) -> list[Polygon]:
-    return list(geometry.geoms) if isinstance(geometry, MultiPolygon) else [geometry]
+    """The polygons of a geometry. Shapes that also touch somewhere leave lines and points in an intersection."""
+    return [part for part in simple_parts(geometry) if part.geom_type == "Polygon"]
+
+
+def clipped(geometry, area):
+    """The intersection with ``area`` without the lines and points where the two only touch.
+
+    Areas stay areas, lines stay lines and points stay points."""
+    result = make_valid(geometry.intersection(area))
+    parts = simple_parts(result)
+    kept = [part for part in parts if get_dimensions(part) == get_dimensions(geometry)]
+    if len(kept) == len(parts) and result.geom_type != "GeometryCollection":
+        return result
+    return unary_union(kept) if kept else Polygon()
 
 
 def local_geometry(geometry, source_crs, settings, *, transformer=None):

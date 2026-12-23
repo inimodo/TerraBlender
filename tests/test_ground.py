@@ -353,6 +353,45 @@ def test_road_areas_of_a_city_are_joined_in_tiles():
         assert tiled.is_valid and whole.symmetric_difference(tiled).area < 1e-4 * whole.area
 
 
+def test_shapes_that_only_touch_leave_no_lines():
+    from terrablender.geo import clipped, polygons
+
+    street = shapely.union_all([shapely.box(0, 0, 100, 6), shapely.box(40, 0, 46, 60)])
+    # One side of the area runs along the cross street's edge, a corner touches the main street.
+    area = shapely.union_all([shapely.box(-10, -10, 30, 30), shapely.box(46, 20, 80, 40), shapely.box(90, 6, 95, 20)])
+    assert street.intersection(area).geom_type == "GeometryCollection"
+    result = clipped(street, area)
+    assert result.area == pytest.approx(180) and [part.geom_type for part in polygons(result)] == ["Polygon"]
+    assert polygons(street.intersection(area))[0].equals(result) and polygons(shapely.Polygon()) == []
+    assert clipped(shapely.box(0, 0, 1, 1), shapely.box(1, 0, 2, 1)).is_empty
+    line = clipped(shapely.LineString([(0, 0), (5, 0), (5, 5)]), shapely.union_all([shapely.box(0, -1, 2, 1), shapely.box(5, 3, 6, 4), shapely.box(2, 0, 3, 1)]))
+    assert shapely.get_dimensions(line) == 1
+
+
+def test_streets_along_walls_and_borders(monkeypatch):
+    """Streets that exactly touch houses, the project border and chunk borders."""
+    houses = [shapely.box(20, 54, 40, 70), shapely.box(104, 10, 120, 30), shapely.box(60, 30, 80, 46)]
+    lines = [((0, 50), (200, 50), 8), ((100, 0), (100, 200), 8), ((0, 0), (200, 0), 6), ((150, 50), (150, 120), 4), ((-40, 204), (240, 204), 8)]
+    data = SimpleNamespace(areas=[{"id": "p", "category": "parking", "polygon": shapely.box(104, 54, 130, 80), "tags": {}}], points=[], lines=[
+        {"id": str(i), "category": "road", "xy": np.array([a, b], float), "width": float(width), "assumed_width": False,
+         "tags": {"highway": "service" if width == 4 else "residential"}} for i, (a, b, width) in enumerate(lines)])
+    rows = [{"properties": "{}", "footprint": json.dumps(shapely.geometry.mapping(house)), "height": 9.0} for house in houses]
+    # The street at the northern edge only touches the wall of a long house.
+    rows.append({"properties": "{}", "footprint": json.dumps(shapely.geometry.mapping(shapely.box(-40, 200, 240, 208))), "height": 9.0})
+    monkeypatch.setattr(ground, "structure_of", lambda properties: "")
+    plan = ground.plan_ground(SimpleNamespace(buildings_near=lambda *_, **__: rows), data, (0, 0, 200, 200))
+    assert {geometry.geom_type for _, geometry, _, _ in plan.zones} <= {"Polygon", "MultiPolygon"}
+    zones, *_ = ground.paint_plan(plan, Frame.over((0, 0, 200, 200), 0.5))
+    assert (zones == ground.ZONE["road"]).any()
+    streets = ground_mesh.Streets.of(plan)
+    for (column, row), part in streets.divide((0, 0, 200, 200), 4, 4).items():
+        xs, ys = np.linspace(column * 50, column * 50 + 50, 26), np.linspace(200 - row * 50, 150 - row * 50, 26)
+        flat, up = np.zeros((26, 26), np.float32), np.tile(np.array([0, 0, 1], np.float32), (26, 26, 1))
+        builder = ground_mesh.Builder()
+        ground_mesh.ground_faces(builder, xs, ys, ground_mesh.Surface(xs, ys, flat, up), part)
+        assert builder.count
+
+
 def test_sizes_follow_the_area():
     # A city of 700 km² keeps the model's work, the masks and OpenCV's image size within limits.
     side = 26_600.0

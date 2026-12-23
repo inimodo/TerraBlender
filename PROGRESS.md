@@ -474,3 +474,11 @@
   - The Vienna project (530 × 450 m) with the AI models gives the same ground as before in 99.2 % of the picture.
 - **Known issues:** not tested on Windows, on a CUDA device, or with 250 million cells (this computer uses 60 million; about 25 GB are expected). The land-cover network itself was replaced by a colour rule in the 27 km test.
 - **Next:** finer orthophotos for large areas (download in parts), so that the AI model can also read a whole city.
+
+## 2026-12-23 — Streets that touch walls and borders
+
+- **Reported error:** terrain generation after an OpenStreetMap import stopped with `'GeometryCollection' object has no attribute 'exterior'`. Where a street exactly touches a building wall or the border of the area, cutting it leaves lines and points beside the areas. The change for large areas earlier today let them through.
+- **Fix** (`geo.py`, `ground.py`, `ground_mesh.py`): `clipped` cuts shapes and drops what only touches; `polygons` returns only polygons for any input. Road areas, sidewalks, kerbs and the streets of each chunk use them.
+- **Tests:** 101 passed, 1 skipped; pyflakes clean. New: shapes that only touch, and streets along walls, project border and chunk borders.
+- **Checks:** 380 random cities whose streets share edges with houses, borders and chunks, from painting to kerbs, rails and markings: no errors, and the ground of every chunk is complete. The earlier code failed in 24 of the first 80, partly in the kerb step that follows the reported error. The Vienna project with real map data generates with computed materials.
+- **Known issues:** not run with the user's own map data, on Windows or on a CUDA device.

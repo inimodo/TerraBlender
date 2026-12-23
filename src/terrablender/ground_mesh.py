@@ -14,7 +14,7 @@ import numpy as np
 import shapely
 from shapely.ops import substring
 
-from .geo import polygons
+from .geo import clipped, polygonal, polygons
 from .map_data import densified, on_ground
 
 KERB_M, STONE_M, LIP_M = 0.12, 0.15, 0.02
@@ -37,7 +37,7 @@ def tidy(geometry, smallest: float, tolerance: float):
             holes = [ring for ring in part.interiors if shapely.Polygon(ring).area >= smallest]
             parts.append(shapely.Polygon(part.exterior, holes))
     joined = shapely.union_all(parts).simplify(tolerance) if parts else shapely.Polygon()
-    return shapely.union_all(polygons(shapely.make_valid(joined)))
+    return polygonal(joined)
 
 
 def split(geometry, bounds, columns: int, rows: int, margin: float) -> dict:
@@ -51,7 +51,7 @@ def split(geometry, bounds, columns: int, rows: int, margin: float) -> dict:
     def halve(piece, c0, c1, r0, r1):
         area = shapely.box(west + c0 * wide - margin, north - r1 * high - margin, west + c1 * wide + margin, north - r0 * high + margin)
         if not area.contains(piece):
-            piece = shapely.make_valid(piece.intersection(area))
+            piece = clipped(piece, area)
         if piece.is_empty:
             return
         if c1 - c0 == 1 and r1 - r0 == 1:
@@ -142,7 +142,7 @@ class Streets:
             return None
         kerbless = shapely.make_valid(plan.roads.difference(road.buffer(0.02)))
         kerbless = shapely.union_all([part for part in polygons(kerbless) if part.area > 6 and not part.buffer(-0.6).is_empty])
-        joins = road.boundary.intersection(kerbless.buffer(0.15)) if not kerbless.is_empty else shapely.LineString()
+        joins = clipped(road.boundary, kerbless.buffer(0.15)) if not kerbless.is_empty else shapely.LineString()
         stone = road.buffer(STONE_M, join_style="mitre", mitre_limit=2).difference(road)
         if not kerbless.is_empty:
             stone = stone.difference(kerbless.buffer(0.05))
@@ -189,9 +189,11 @@ class Streets:
         area = shapely.box(*bounds).buffer(margin, join_style="mitre")
         if not self.road.intersects(area):
             return None
-        clipped = [shapely.make_valid(item.intersection(area)) for item in (self.road, self.stone, self.joins, self.ramps)]
-        shapely.prepare(clipped)
-        return Streets(*clipped, self.height)
+        parts = [clipped(item, area) for item in (self.road, self.stone, self.joins, self.ramps)]
+        if parts[0].is_empty:
+            return None
+        shapely.prepare(parts)
+        return Streets(*parts, self.height)
 
     def drop(self, x, y, inside) -> np.ndarray:
         """How far the ground lies below the terrain surface; ``inside``: on the carriageway side."""

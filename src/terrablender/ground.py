@@ -27,7 +27,7 @@ import shapely
 from shapely.geometry import shape
 
 from . import landcover, models
-from .geo import polygons
+from .geo import clipped, polygonal, polygons
 from .ground_layouts import MATERIALS
 from .map_data import on_ground
 from .project import Project
@@ -225,10 +225,10 @@ def in_tiles(parts, work, reach: float, tile: float = 1500.0):
         near = parts[tree.query(around, predicate="intersects")]
         if not len(near):
             return shapely.Polygon()
-        near = shapely.make_valid(shapely.intersection(near, around))
-        return shapely.union_all(polygons(work(shapely.union_all(near)).intersection(box)))
+        near = [polygonal(part) for part in shapely.intersection(near, around)]
+        return clipped(work(shapely.union_all(near)), box)
     with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 1))) as pool:
-        return shapely.union_all(list(pool.map(one, [(c, r) for r in range(rows) for c in range(columns)])))
+        return polygonal(shapely.union_all(list(pool.map(one, [(c, r) for r in range(rows) for c in range(columns)]))))
 
 
 def rounded(merged):
@@ -299,11 +299,11 @@ def plan_ground(project: Project, data, bounds, votes: dict | None = None) -> Pl
     open_air = area.difference(result.covered)
     if driven:
         merged = in_tiles(driven + lots, rounded, 8.0)
-        result.roads = shapely.union_all(polygons(shapely.make_valid(merged.intersection(open_air))))
+        result.roads = clipped(merged, open_air)
         roads.insert(0, ("road", result.roads, -1, "junctions"))
     if kerbed:
         merged = in_tiles(kerbed + lots, rounded, 8.0)
-        result.kerbed = shapely.union_all(polygons(shapely.make_valid(merged.intersection(open_air))))
+        result.kerbed = clipped(merged, open_air)
     if result.roads is not None:
         result.zones.append(("sidewalk", in_tiles([result.roads], lambda roads: roads.buffer(4.5).difference(roads), 8.0), INDEX.get(votes.get("sidewalk"), -1), "sidewalk"))
     if rails:

@@ -470,6 +470,7 @@
 - **Tests:** 99 passed, 1 skipped; pyflakes clean. New tests cover block sizes and alignment, continuing after an interruption, coarse orthophotos, size limits, tiled road areas, streets divided among chunks, and the panel's hint.
 - **Checks** (4 CPU cores, 15 GB of memory, no GPU):
   - A 27 × 27 km test city made of repeated Vienna data (204,000 buildings, 528,000 lines) with an orthophoto of 3.3 m: complete in 607 s before the faster road step, at most 9 GB of memory, 729 chunks. Blender file 62 s, output view 48 s.
+  - The same city with an orthophoto of 0.6 m, continued after an interruption: complete, at most 8.6 GB of memory, no picture larger than 2,248 × 2,248 pixels.
   - The Vienna project (530 × 450 m) with the AI models gives the same ground as before in 99.2 % of the picture.
 - **Known issues:** not tested on Windows, on a CUDA device, or with 250 million cells (this computer uses 60 million; about 25 GB are expected). The land-cover network itself was replaced by a colour rule in the 27 km test.
 - **Next:** finer orthophotos for large areas (download in parts), so that the AI model can also read a whole city.
